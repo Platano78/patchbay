@@ -1,0 +1,20 @@
+{
+  "format": "patchbay-line-spec/1",
+  "name": "fixture",
+  "match": ["teapot"],
+  "limits": {"max_chars": 40, "max_syllables": 8, "mean_syllables": 6, "max_dur_s": 1.7, "max_word_chars": 16, "charset": "ascii-printable"},
+  "audio": {"rate": 16000, "lufs": -16.0, "peak_dbfs": -1.0, "fade_ms": 20},
+  "situations": [
+    {"id": "greet", "describe": "Someone knocks on your case to get your attention. Tell them the time.", "count": 3, "voiced": false, "max_chars": 40, "tokens": ["time"]},
+    {"id": "prod", "describe": "Someone keeps poking you with a finger and you are getting annoyed.", "count": 3, "voiced": true, "max_chars": 40, "tokens": []},
+    {"id": "status.work", "describe": "You are busy working on something for someone.", "count": 1, "voiced": false, "max_chars": 24, "tokens": []}
+  ],
+  "qualifiers": {
+    "tod.night": "late at night",
+    "batt.low": "while your battery is nearly empty"
+  },
+  "buckets": [
+    {"situation": "greet", "qualifier": "batt.low", "count": 2},
+    {"situation": "prod", "qualifier": "tod.night", "count": 2}
+  ]
+}

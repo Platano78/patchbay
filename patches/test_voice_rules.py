@@ -19,6 +19,14 @@ from patches.voice_rules import (
     apply_system_rules,
 )
 
+
+def test_no_promise_rule_is_at_the_end_after_the_clarify_rule():
+    assert _NO_PROMISE_RULE in DEFAULT_RULES
+    assert DEFAULT_RULES.index(_CLARIFY_RULE) < DEFAULT_RULES.index(_NO_PROMISE_RULE)
+    assert "If asked for a better joke, tell the joke" in DEFAULT_RULES
+    assert "never say 'let me get a better one'" in DEFAULT_RULES
+
+
 RULES = "Always answer completely and thoroughly."
 
 
@@ -277,9 +285,15 @@ _CLARIFY_RULE = (
     "or guessing."
 )
 
+_NO_PROMISE_RULE = (
+    "Never end your reply by promising an action you have not done. If asked "
+    "for a better joke, tell the joke; never say 'let me get a better one'. "
+    "Do the work now in this reply, or ask one short question if you need "
+    "more information."
+)
 
-def test_default_rules_end_with_the_clarify_rule():
-    assert DEFAULT_RULES.endswith(_CLARIFY_RULE)
+
+def test_default_rules_include_the_clarify_rule_once():
     assert DEFAULT_RULES.count(_CLARIFY_RULE) == 1
 
 
@@ -289,3 +303,26 @@ def test_clarify_rule_comes_before_the_date_line():
     content = out[0]["content"]
     assert content.index(_CLARIFY_RULE) < content.index("Today's date is")
     assert content.endswith("Saturday, October 24, 2026.")
+
+
+# ── no-fabrication rule ───────────────────────────────────────────────────
+
+_NO_FABRICATE_RULE = (
+    " Never make up names, places, numbers or facts. If you don't know, or a "
+    "tool didn't return the answer, say so plainly instead of guessing."
+)
+
+
+def test_default_rules_carry_the_no_fabrication_rule_once_at_the_end():
+    assert DEFAULT_RULES.count(_NO_FABRICATE_RULE) == 1
+    assert DEFAULT_RULES.endswith(_NO_PROMISE_RULE + _NO_FABRICATE_RULE)
+
+
+def test_no_fabrication_rule_follows_override_semantics():
+    assert _parse("off") == ""
+    assert _parse("my rules") == "my rules"
+
+
+def test_default_rules_say_curse_words_in_full_never_asterisks():
+    # 2026-12-12 phone-app session: "kept taking 'sh*t' breaks" was spoken with the asterisk.
+    assert "never replace letters with asterisks" in DEFAULT_RULES

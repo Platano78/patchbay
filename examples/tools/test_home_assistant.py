@@ -189,6 +189,20 @@ class TestParseCommand(unittest.TestCase):
             ha.Intent("query_power", "kitchen light"),
         )
 
+    def test_query_power_check_and_state_phrasings(self):
+        want = ha.Intent("query_power", "living room light")
+        for phrase in (
+            "check if the living room light is on",
+            "check if the living room light is on?",
+            "please check whether the living room light is off",
+            "what state is the living room light",
+            "what state is the living room light in?",
+            "what's the state of the living room light?",
+            "what is the status of the living room light",
+        ):
+            self.assertEqual(ha.parse_command(phrase), want, phrase)
+        self.assertIsNone(ha.parse_command("check if it is raining"))
+
     def test_query_temperature(self):
         self.assertEqual(
             ha.parse_command("what's the temperature in the living room?"),

@@ -137,6 +137,8 @@ else
   echo "Skipping the optional kokoro TTS extra: it does not support Python $VENV_PY_VERSION yet (pocket, the default TTS, is unaffected)."
 fi
 "$INSTALL_DIR/.venv/bin/pip" install -e "$INSTALL_DIR[pocket,websocket]"
+# Optional read-only calendar tool (docs/calendar.md). If these fail to import, the tool stays off.
+"$INSTALL_DIR/.venv/bin/pip" install icalendar recurring-ical-events
 
 echo "Applying cockpit patch pack"
 bash "$SCRIPT_DIR/patches/apply.sh"

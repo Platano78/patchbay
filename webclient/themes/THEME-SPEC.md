@@ -52,8 +52,8 @@ defends against *incompetence* — a rig that forgets to clean up — not agains
 
 Do not write a rig from this document alone. There is no separate rig authoring
 guide; this file is the reference for tokens, mounts and primitives, which both tiers
-share, and the rest of the contract is the code: read `webclient/avatar/avatar.mjs`
-(the avatar pane's render and lifecycle glue — the reference for how a WebGL module
+share, and the rest of the contract is the code: read `webclient/characters/player.mjs`
+(the character pane's render and lifecycle glue — the reference for how a canvas module
 here starts, pauses and tears down), `setTheme()` and `mountRigForTheme()` in
 `index.html`, and the teardown/reaper gates in `webclient/test_webclient.py`.
 
@@ -92,6 +92,49 @@ needs must already be sitting on the visitor's machine or expressible in CSS.
 - `name` — short label shown under the swatch in the settings drawer.
 - `swatch` — exactly two hex colors used to paint the picker's split-circle swatch
   (background color, then accent color, is the usual choice).
+- `stage` — optional. `"character"` makes the character the centrepiece of the whole
+  screen while this theme is active (see "Character stage" below). Any other value, or
+  none, leaves the normal layout.
+
+## Character stage
+
+A theme entry with `"stage": "character"` turns the character pane into a full-screen
+stage. While that theme is active **and the pane is expanded**, `<html>` carries the class
+`character-stage`; the pane's collapse chevron (`#avatarToggle`) takes the class off and
+the normal layout back, and expanding puts both back. The player is one instance either
+way (it is never rebuilt), and the cockpit re-measures its fit (`s10UpdateFit`) after
+every toggle. The stage replaces the S10 height cap: with the class on, `data-s10` is
+never set and the page scrolls.
+
+What the base sheet (index.html, "Character stage" block) does, knowing no theme and no
+character:
+
+- `#avatarPane` becomes a fixed full-viewport layer **behind** the chassis; `#avatarMount`
+  is a centred square of `min(80vw, 80vh)` and the player's canvas fills it: a black disc,
+  round, as in the normal pane.
+- `body > .device` loses its chassis paint, becomes the stacking context above the pane
+  and takes no pointer events itself, so a tap on empty space reaches the canvas. Cards,
+  rails, controls and the PTT key take pointer events back; decorative layers that say
+  `pointer-events: none` for themselves keep it.
+- Panels float over the stage on a translucent `--surface-2` with a blur. The gauge
+  (`.meter-housing`) makes way; the lamps and the deck stay.
+- Desktop (>= 1024px): the `monitor` chassis area is gone, so `console` spans all three
+  columns, leaving the middle column (the old meter) open for the disc.
+- Phone (<= 880px): the ARM / TALK row is fixed to the bottom edge and the cards start
+  below the fold, scrolling over the stage.
+
+What a stage theme does (everything is scoped `[data-theme="<id>"].character-stage …`):
+frame, bezel, glow and backdrop **around** the disc, relayout of the wings by redefining
+`grid-template-areas` as usual (the same area names; there is no `monitor`), restyling
+the MONITOR tab (`#avatarPane .lcd-head`, which carries the chevron). Rules that must
+beat the base need its specificity: the base targets `#lowerBay #avatarPane` and
+`#lowerBay #avatarMount`, so repeat those ids.
+
+**Never recolour the character, and never put anything over the disc.** The canvas is true
+black inside its circle and the engine's colours are its own (engine parity rule): no
+`filter`, `mix-blend-mode`, tint, overlay or inset shadow that reaches into the disc.
+Outer rings and outer glows on `#avatarMount::before` / `::after` are the idiom (`--level`
+may drive their opacity and glow size).
 
 ## Local overlay (untracked skins that never ship)
 
@@ -105,7 +148,7 @@ this directory included, to anyone who can reach its port — so anything you
 put here can be downloaded by every device that can open the cockpit.
 
 - `webclient/themes/local/themes.json` - same JSON array schema as the tracked
-  `themes/themes.json` above (`id`, `name`, `swatch`, optional `avatar`).
+  `themes/themes.json` above (`id`, `name`, `swatch`).
 - A theme registered in the **local** manifest loads its CSS from
   `themes/local/<id>.css` instead of `themes/<id>.css`. A theme in the tracked
   manifest still loads from `themes/<id>.css` - the manifest a theme is listed
@@ -123,11 +166,9 @@ put here can be downloaded by every device that can open the cockpit.
   `[data-theme="<id>"]`, the `check-theme.py` gate, no external network
   requests - applies to a local theme identically.
 
-The same pattern exists for avatars: `webclient/avatar/local/` is likewise
-gitignored and may hold a `registry.mjs` whose entries get appended to the
-avatar registry at boot, so a local-only theme can pair with a local-only
-avatar module - see "Avatar theming" below for what an avatar block itself
-can carry.
+The same pattern exists for characters: `webclient/characters/local/` is likewise
+gitignored and holds the character engine and files (see
+`webclient/characters/README.md`); a theme does not configure them.
 
 ## The complete token list - two layers
 
@@ -157,7 +198,7 @@ primitive).
 
 `instrument` (`BUILTIN_THEMES` in `index.html`) has no `[data-theme="instrument"]`
 CSS block at all - it's just the `:root` defaults for both layers, registered
-in JS only for its swatch/name/avatar entry. Your custom theme's CSS file
+in JS only for its swatch/name entry. Your custom theme's CSS file
 should redefine all 23 outer-layer tokens under your own
 `[data-theme="<id>"]` selector - anything you don't override falls through to
 whatever theme was active before (the instrument `:root` defaults, absent a
@@ -284,7 +325,7 @@ paragraph. **The PTT key (`#ptt`) must remain clickable at every viewport,
 capped or not** — that half of the old contract is still exactly true, and
 is still verified the same way: a hit-test (`elementFromPoint()` at its own
 centre), not a geometry check, since an ancestor's `overflow-y: auto` clip
-or a sibling painted on top of it (the avatar module's own canvas covered it
+or a sibling painted on top of it (the character player's own canvas covered it
 in one build during S10's own development) both defeat a plain
 `getBoundingClientRect()` comparison while still failing the one thing that
 actually matters — can the user press TALK.
@@ -387,22 +428,16 @@ measures there) and asserts `#meterFace` exists before checking its size,
 so a rig that removes it entirely doesn't fail a gate that was never
 written for it.
 
-**For THIS owner, the S10-capped state is not one case among several —
-it is the state he actually occupies.** Measured, not assumed: at his
-real viewport (1271px tall) the runtime fit gate (`data-s10="cap"`,
-`s10UpdateFit()`) engages at every width from the 1280px floor up through
-1920px, every time. A rule written as "give a region a real resting size
-in the base/uncapped state, then reset it away under the cap" reads like
-a base case with a capped exception, but for this owner it collapses to
-just the capped branch — the base-state rule is dead code that LOOKS like
-a feature, because the state it targets never actually renders for him.
-If you're adding a base/capped pair to this chassis, put whatever you
-actually want him to see in the CAPPED branch, not the base one, and
-verify against 1271px tall before assuming otherwise (V4's tape/deck
-floors, `minmax(190px, 1fr)` / `minmax(150px, 1fr)` in the `html[data-
-s10="cap"] body > .device` rule, `index.html`, exist precisely because
-the base-state version of that same idea was checked and found to never
-apply for him).
+**Verify both the capped and the uncapped layouts.** The runtime fit gate
+(`data-s10="cap"`, `s10UpdateFit()`) engages on many desktop viewports, for
+example at a 1271px-high window at every width from the 1280px floor to
+1920px. A rule written as "give a region a real resting size in the base state,
+then reset it away under the cap" can collapse to just the capped branch there,
+so the base-state rule never renders and only looks like a feature. Check a
+1271px-high viewport as well as a taller one, keep push-to-talk reachable, and
+give capped grid regions explicit minimum sizes (the `html[data-s10="cap"]
+body > .device` rule in `index.html` does this with `minmax(190px, 1fr)` and
+`minmax(150px, 1fr)` floors).
 
 **Cards / hero text:** `.card`, `#transcript` / `#transcriptBody` (user's
 words), `#assistantText` / `#assistantBody` (assistant's reply - gets
@@ -440,7 +475,7 @@ the horizontal switch primitive: `.switch-h-row` > `.switch-h-visual` >
 Voice Lab group). Settings are now organized as five `<details>` disclosure
 groups, each `<summary>` a `.disc-lamp` + `.nom` + `.chev`: `#personaGroup`
 ("Persona Workshop"), `#appearanceGroup` ("Faceplate" - holds
-`#themeSwatches` and `#avatarSelect`), `#inputGroup` ("Input Stage" - holds
+`#themeSwatches` and `#characterSelect`), `#inputGroup` ("Input Stage" - holds
 `#wakeToggle` / `#wakeModelSelect` / `#phoneContextToggle` / `#camSelect`),
 `#wsUrlAdvanced` ("Connection"), `#voiceCloneAdvanced` ("Voice Lab"). Within
 those: `#themeSwatches` (JS-populated; each entry is a `.themeSwatch` button
@@ -605,7 +640,7 @@ existing classes. All of these are live and composable:
 - `html[data-va-state]` - `connecting` / `connected` / `error`.
 - `#dot.connected` / `.connecting` / `.error`, `#statusText.shimmer`,
   `#ptt.recording`, `#assistantText.speaking`, `#gateApprove.holding`,
-  `#settingsPanel.open` / `#settingsOverlay.open`, `html.avatar-immersive`,
+  `#settingsPanel.open` / `#settingsOverlay.open`,
   `#questCard[data-cockpit-status]`, `html[data-mood]`, `html[data-theme]`.
 
 The base stylesheet already derives the four `.state-lamps` bulbs and
@@ -663,16 +698,16 @@ in progress), `#gateApproveFill` / `.gateHoldFill` (the progress fill; width
 driven every frame by the JS-set `--hold-progress` custom property, `0` to
 `1` — restyle color/shape freely, but the fill mechanism itself is JS-owned).
 
-**Avatar pane (inside `#lowerBay`, all viewports, lazy-loaded; see
-`avatar/avatar.mjs`):** `#avatarPane` (root container - visible at every
+**Character pane (inside `#lowerBay`, all viewports, lazy-loaded; see
+`characters/player.mjs`):** `#avatarPane` (root container - visible at every
 width now: `#lowerBay #avatarPane`'s own display rule outranks the older
 `display:none` base rule that used to gate it to desktop; `.collapsed` class
 shrinks it to a thin strip when the user toggles it closed), `#avatarMount`
-(the TalkingHead render target — the avatar module appends its own `<canvas>`
-here; never add DOM of your own inside it), `#avatarFallback` (JS toggles
-`hidden`; shown with a static message if the avatar module fails to load or
-exhausts its WebGL-context-loss rebuild attempts), `#avatarToggle` (collapse/
-expand chevron button — JS keeps its `aria-expanded` in sync).
+(the character player's render target — the player appends its own `<canvas>`
+here; never add DOM of your own inside it), `#avatarToggle` (collapse/
+expand chevron button — JS keeps its `aria-expanded` in sync). The ids keep
+their old avatar names for CSS stability. The character select is
+`#characterSelect` in the Faceplate settings group.
 
 **Mechanics you must never override** (in addition to never renaming/
 removing/restructuring any hook above): `#gateApprove`'s `touch-action: none`
@@ -684,84 +719,17 @@ and the one-shot approve/deny guard states (`#gateApprove[aria-disabled]` /
 `tabindex`, `#gateDeny[disabled]`) — a theme's `:hover`/`:active` rules may
 style these states but must never use `pointer-events` or `!important` to
 re-enable a control the script has disabled, since that reopens the
-double-submit window the guard exists to close. For the avatar pane:
+double-submit window the guard exists to close. For the character pane:
 the `<canvas>` inside `#avatarMount` has its size and existence managed
-entirely by `avatar/avatar.mjs` (TalkingHead's own `ResizeObserver` sizes it
-off `#avatarMount`'s box) — never set `display`/`width`/`height` on the
+entirely by `characters/player.mjs` (its `ResizeObserver` sizes it off
+`#avatarMount`'s box) — never set `display`/`width`/`height` on the
 canvas element itself in a theme rule. `#avatarPane.collapsed` mirrors
 JS/localStorage state (`va-avatar`) — restyle its collapsed appearance
 freely (the built-in rule shrinks `height`) but never rename the class or
-fight its JS-driven transition with `!important`. `#avatarFallback`'s
-JS-driven `hidden` toggling on load-failure/context-loss must never be
-forced visible/invisible by a theme, same rule as `#gateBanner` above. The
-avatar's 3D head model, material tinting, and lighting are theme-config-owned
-via the `avatar` block in `themes.json` (see "Avatar theming" below) — never
-hardcode head/model styling in a theme CSS file (CSS can't reach into WebGL
-anyway, but the config-vs-code line is the same principle as everywhere else
-in this spec).
-
-## Avatar theming
-
-A theme entry (built-in, in `index.html`'s `BUILTIN_THEMES`, or custom, in
-`themes.json`) may carry an optional `avatar` block. Every field is optional;
-an absent block, or an absent field within a present block, resets that
-aspect to `avatar/avatar.mjs`'s own base default (not to whatever the
-previous theme left behind) — so switching themes back and forth is always
-idempotent, never additive drift.
-
-```jsonc
-"avatar": {
-  "model": "./avatar/model/<file>.glb",        // omit = keep current/base GLB
-  "materials": { "hair": "#hex", "skin": "#hex", "top": "#hex", "eyes": "#hex" },
-  "lighting": { "ambientColor": "#hex", "ambientIntensity": 2, "keyColor": "#hex", "keyIntensity": 30 },
-  "cameraView": "head",                         // passed straight to TalkingHead's setView()
-  "defaultMood": "neutral"                      // one of the app's own mood values (see Mood system below), not a TalkingHead mood name
-}
-```
-
-**`model`** — GLB URL. Different from the currently-loaded model → the avatar
-module swaps it via TalkingHead's `showAvatar()` (which disposes/replaces the
-previous armature/materials on its own — no manual cleanup needed). Supersede-
-safe: a generation counter means a stale in-flight swap can never clobber a
-newer theme change that arrived after it.
-
-**`materials`** — semantic slot names, not raw mesh/material names. `hair` /
-`skin` / `top` / `eyes` are the only slots. Real name mapping lives in
-`avatar/avatar.mjs`'s `SLOT_TO_MATERIAL`, e.g. RPM/Wolf3D-convention GLBs use
-`Wolf3D_Hair` / `Wolf3D_Skin` (mesh `Wolf3D_Head`) / `Wolf3D_Outfit_Top` /
-`Wolf3D_Eye`; other vendored GLBs (e.g. `avatarsdk.glb`) use their own scheme
-(`AvatarHead`/`AvatarBody`, `outfit_top`, `AvatarLeftEyeball`/
-`AvatarRightEyeball`) and are mapped alongside. A slot with no matching
-mesh/material on the currently-loaded model is skipped silently — this is
-expected, not an error (e.g. `avatarsdk.glb` has no distinct hair mesh).
-Colors are applied as `material.color.set(hex)`, a tint multiply over the
-GLB's own diffuse texture — RPM-style materials default to white
-(no-op tint), which is why an absent slot resets to `#ffffff` rather than to
-some captured "original" value: white IS the model's native, untinted look
-on any GLB built to the same convention.
-
-**`lighting`** — drives TalkingHead's own lit-scene API (`head.setLighting()`
-under the hood): `ambientColor`/`ambientIntensity` → the scene's ambient
-light, `keyColor`/`keyIntensity` → its directional "key" light. The library's
-separate spot light is not exposed here (left at its construction default in
-every theme). Absent fields reset to TalkingHead's own constructor defaults
-(`#ffffff` / `2` ambient, `#8888aa` / `30` key) — same idempotency guarantee
-as materials.
-
-**`cameraView`** / **`defaultMood`** — thin passthroughs (`head.setView()`,
-the existing mood pipeline) for a theme that wants a different framing or
-starting expression; most themes can leave both unset.
-
-Reapplication is guaranteed after a model swap too (a fresh `showAvatar()`
-call resets every material to the GLB's own defaults, so `materials`/
-`lighting` are always re-applied immediately after any swap completes, not
-just on a same-model theme change).
-
-**Local-only avatar modules** pair with a local-only theme (see "Local
-overlay" above): `webclient/avatar/local/` is gitignored, and a
-`registry.mjs` placed there has its entries appended to the avatar registry
-at boot, the same idea as `themes/local/themes.json` for CSS themes. Use it
-for a GLB you can't redistribute in the public repo.
+fight its JS-driven transition with `!important`. Which character is drawn
+is the user's setting (`va-character`) and the installed files, never a
+theme's: CSS cannot reach into the canvas anyway, and a theme must not hide
+the pane to swap in its own centrepiece.
 
 ## Mood system
 
@@ -1049,10 +1017,7 @@ positioned in DOM order right after `#gateBanner` and before
 mount rule as `#meterChrome`/`.panelFrame`/`#pttDeco`/`#fxBack`/`.statCol` -
 nothing special about its default state). Intended for a full-width
 notification/banner treatment; give it a real height and content via
-`::before`/`::after` or background in your scoped rule. In immersive avatar
-mode (`html.avatar-immersive`) the base stylesheet already lifts it to
-`position: relative; z-index: 10` so it floats above the avatar canvas if a
-theme makes it visible there too.
+`::before`/`::after` or background in your scoped rule.
 
 **`#vaMist`** — not a DOM mount but an inert, static, zero-size
 (`width="0" height="0"`) inline `<svg>` `<filter>` block, defined once near
@@ -1178,8 +1143,8 @@ variable `Cinzel[wght].ttf` at weights 700 and 900, subsetted to
 
 `hacker` (terminal/green-on-black) is a shipped custom theme -
 `webclient/themes/hacker.css`, registered in `webclient/themes/themes.json`.
-A straight 23-token override plus a scanline overlay, so it's a valid worked
-example throughout. Check `webclient/themes/themes.json` (and,
+It demonstrates token overrides, component-level styling, scanlines and an
+alternative instrument layout, so it's a valid worked example throughout. Check `webclient/themes/themes.json` (and,
 if present, `webclient/themes/local/themes.json`) for the live list rather
 than trusting a name list in this doc - themes get added, removed, or moved
 to the local overlay over time.

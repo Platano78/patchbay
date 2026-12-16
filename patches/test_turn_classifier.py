@@ -167,8 +167,25 @@ def test_ptt_marker():
     tc.reset_ptt()
     assert not tc.ptt_owns_turn(100.0)
     tc.note_ptt("down", 100.0)
-    assert tc.ptt_owns_turn(150.0)  # held: it is a PTT turn
+    assert tc.ptt_owns_turn(100.0 + tc.PTT_MAX_AGE_S - 1)  # held: it is a PTT turn
     tc.note_ptt("up", 151.0)
     assert tc.ptt_owns_turn(153.0)  # the release's flush ends the turn here
     assert not tc.ptt_owns_turn(151.0 + tc.PTT_GRACE_S + 0.1)
+    tc.reset_ptt()
+
+
+def test_duplex_owns_turn_without_changing_ptt_grace():
+    tc.reset_ptt()
+    tc.note_duplex(False)
+    assert not tc.duplex_owns_turn()
+    assert not tc.ptt_owns_turn(100.0)
+    tc.note_duplex(True)
+    assert tc.duplex_owns_turn()
+    assert tc.ptt_owns_turn(100.0)
+    tc.note_duplex(False)
+    assert not tc.duplex_owns_turn()
+    assert not tc.ptt_owns_turn(100.0)
+    tc.note_ptt("up", 100.0)
+    assert tc.ptt_owns_turn(100.0 + tc.PTT_GRACE_S - 0.1)
+    assert not tc.ptt_owns_turn(100.0 + tc.PTT_GRACE_S + 0.1)
     tc.reset_ptt()

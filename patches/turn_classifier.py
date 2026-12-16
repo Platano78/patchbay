@@ -14,9 +14,9 @@ when the VAD thinks an open-mic turn just ended.
 ``threshold`` option.
 
 Fail-open: any error, timeout or odd answer is "unknown", which behaves exactly
-like having no classifier. Push-to-talk turns are never classified (the release
-is the user's explicit end): ``websocket_streamer`` reports PTT down/up through
-``note_ptt`` and the VAD asks ``ptt_owns_turn``.
+like having no classifier. Push-to-talk turns and live TYGER duplex turns are
+never classified: ``websocket_streamer`` reports their ownership and the VAD
+asks ``ptt_owns_turn``.
 
 Stdlib + numpy (+ scipy for a non-16 kHz pipeline); no ``speech_to_speech`` imports.
 """
@@ -107,6 +107,16 @@ class _PttMarker:
 
 
 _PTT = _PttMarker()
+_DUPLEX_ACTIVE = False
+
+
+def note_duplex(active: bool) -> None:
+    global _DUPLEX_ACTIVE
+    _DUPLEX_ACTIVE = active
+
+
+def duplex_owns_turn() -> bool:
+    return _DUPLEX_ACTIVE
 
 
 def note_ptt(state: str, now: float | None = None) -> None:
@@ -114,7 +124,7 @@ def note_ptt(state: str, now: float | None = None) -> None:
 
 
 def ptt_owns_turn(now: float | None = None) -> bool:
-    return _PTT.owns_turn(time.monotonic() if now is None else now)
+    return duplex_owns_turn() or _PTT.owns_turn(time.monotonic() if now is None else now)
 
 
 def reset_ptt() -> None:

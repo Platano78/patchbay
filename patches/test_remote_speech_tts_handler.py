@@ -19,6 +19,7 @@ service, which another agent is concurrently starting/stopping.
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 import socket
 import sys
 import threading
@@ -28,6 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from queue import Queue
 from threading import Event
 
+import httpx
 import numpy as np
 import pytest
 
@@ -178,7 +180,6 @@ def _make_handler(base_url, pocket_kwargs=None, **overrides):
         base_url=base_url,
         connect_timeout_s=0.3,
         read_timeout_s=2.0,
-        max_duration_s=1.0,
         failure_threshold=3,
         cooldown_s=30.0,
         sample_rate=16000,
@@ -375,7 +376,7 @@ def test_trickle_trips_duration_cap_and_falls_back():
     try:
         handler = _make_handler(
             base_url=server.base_url,
-            max_duration_s=0.3,
+            stall_lag_s=0.3,
             read_timeout_s=5.0,
         )
 
@@ -1316,7 +1317,7 @@ def test_runon_guard_cuts_a_long_stream_without_fallback_or_failure(caplog):
     pcm = _sine_pcm(13.0, 24000)
     server = _StubServer(_make_happy_handler_cls(pcm, writes=650))
     try:
-        handler = _make_handler(base_url=server.base_url, runon_chars_per_s=7.0, max_duration_s=30.0)
+        handler = _make_handler(base_url=server.base_url, runon_chars_per_s=7.0)
         text = "x" * 35  # cap = 2 + 35/7 = 7 s
         with caplog.at_level("WARNING"):
             chunks = list(handler.process(_TTSInput(text)))
@@ -1335,7 +1336,7 @@ def test_runon_guard_disabled_by_default_plays_everything():
     pcm = _sine_pcm(13.0, 24000)
     server = _StubServer(_make_happy_handler_cls(pcm, writes=130))
     try:
-        handler = _make_handler(base_url=server.base_url, max_duration_s=30.0)
+        handler = _make_handler(base_url=server.base_url)
         chunks = list(handler.process(_TTSInput("x" * 35)))
         assert _played_seconds(chunks) >= 12.9
     finally:
@@ -1391,11 +1392,10 @@ def _make_scripted_handler_cls(script):
     return _Handler
 
 
-def test_runon_cut_wins_over_the_deadline_when_the_cap_crossing_chunk_is_late():
-    # 1 s of audio arrives at once, then 2.5 s more arrive after max_duration_s:
-    # that chunk crosses the 3 s cap AND the deadline. Cut, never TimeoutError->pocket.
-    # 8 kHz source keeps the late chunk under one 64 KiB read, so the cap crossing
-    # lands on the first read after the deadline.
+def test_runon_cut_when_the_cap_crossing_chunk_is_late():
+    # 1 s of audio arrives at once, then 2.5 s more arrive 0.6 s later: that chunk crosses the
+    # 3 s run-on cap. Cut cleanly, never a failure and pocket (once a fixed deadline raced it).
+    # 8 kHz source keeps the late chunk under one 64 KiB read.
     script = [(0, _sine_pcm(1.0, 8000)), (0.6, _sine_pcm(2.5, 8000))]
     server = _StubServer(_make_scripted_handler_cls(script))
     try:
@@ -1403,7 +1403,6 @@ def test_runon_cut_wins_over_the_deadline_when_the_cap_crossing_chunk_is_late():
             base_url=server.base_url,
             runon_chars_per_s=7.0,
             source_sample_rate=8000,
-            max_duration_s=0.3,
             read_timeout_s=5.0,
         )
         chunks = list(handler.process(_TTSInput("x" * 7)))  # cap = 2 + 7/7 = 3 s
@@ -1421,7 +1420,7 @@ def test_runon_cut_before_any_audio_was_spoken_fails_over_to_pocket():
     server = _StubServer(_make_scripted_handler_cls([(0, _sine_pcm(4.0, 1000))]))
     try:
         handler = _make_handler(
-            base_url=server.base_url, runon_chars_per_s=7.0, source_sample_rate=1000, max_duration_s=5.0
+            base_url=server.base_url, runon_chars_per_s=7.0, source_sample_rate=1000
         )
         chunks = list(handler.process(_TTSInput("x" * 7)))
 
@@ -1430,3 +1429,380 @@ def test_runon_cut_before_any_audio_was_spoken_fails_over_to_pocket():
         assert chunks[-1].tolist() == [111, 222, 333]
     finally:
         server.close()
+
+
+# ── no length cap: only a STALL ends a stream that is already playing ───────
+# A healthy stream of any length plays to the end. A stall (no bytes for read_timeout_s) or a
+# trickle (audio falling stall_lag_s behind real time) ends the chunk cleanly once audio has
+# played -- no pocket replay in another voice -- and fails over only when nothing was spoken.
+# Driven through a fake stream and a fake clock, so a 60 s stream costs no wall time.
+
+_FAKE_RATE = 8000
+
+
+class _FakeClock:
+    def __init__(self):
+        self.now = time.perf_counter()  # same epoch the handler's old deadline math used
+
+    def monotonic(self):
+        return self.now
+
+
+def _fake_stream_handler(monkeypatch, steps, **overrides):
+    """`steps`: list of (clock_advance_s, bytes | Exception) delivered by iter_bytes."""
+    clock = _FakeClock()
+    monkeypatch.setattr(rsh, "time", types.SimpleNamespace(monotonic=clock.monotonic))
+    handler = _make_handler(
+        base_url="http://unused.invalid", source_sample_rate=_FAKE_RATE, sample_rate=_FAKE_RATE, **overrides
+    )
+
+    class _Resp:
+        def raise_for_status(self):
+            pass
+
+        def iter_bytes(self):
+            for advance, item in steps:
+                clock.now += advance
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+
+    @contextmanager
+    def _open(payload, timeout):
+        yield _Resp()
+
+    handler._open_speech_stream = _open
+    return handler
+
+
+def _one_second():
+    return _sine_pcm(1.0, _FAKE_RATE)
+
+
+def test_long_healthy_stream_plays_to_the_end_with_no_warning(monkeypatch, caplog):
+    # 60 s of audio delivered at 1.2x real time: far past any fixed cap.
+    steps = [(1 / 1.2, _one_second()) for _ in range(60)]
+    handler = _fake_stream_handler(monkeypatch, steps)
+    with caplog.at_level("WARNING"):
+        chunks = list(handler.process(_TTSInput("a long song")))
+    assert _played_seconds(chunks, _FAKE_RATE) >= 59.9
+    assert len(FakePocketTTSHandler.calls) == 0
+    assert handler._consecutive_failures == 0
+    assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+
+
+def test_stall_after_audio_ends_the_chunk_cleanly(monkeypatch, caplog):
+    steps = [(0.1, _one_second()), (0.1, _one_second()), (10.0, httpx.ReadTimeout("no bytes for 10s"))]
+    handler = _fake_stream_handler(monkeypatch, steps)
+    with caplog.at_level("WARNING"):
+        chunks = list(handler.process(_TTSInput("a song")))
+    assert 1.0 <= _played_seconds(chunks, _FAKE_RATE) <= 2.0
+    assert len(FakePocketTTSHandler.calls) == 0
+    assert handler._consecutive_failures == 0
+    assert len([r for r in caplog.records if "stall" in r.getMessage()]) == 1
+
+
+def test_stall_before_any_audio_fails_over_to_pocket(monkeypatch):
+    handler = _fake_stream_handler(monkeypatch, [(10.0, httpx.ReadTimeout("no bytes"))])
+    chunks = list(handler.process(_TTSInput("a song")))
+    assert len(FakePocketTTSHandler.calls) == 1
+    assert handler._consecutive_failures == 1
+    assert chunks[-1].tolist() == [111, 222, 333]
+
+
+def test_trickle_falling_behind_real_time_ends_the_chunk_cleanly(monkeypatch, caplog):
+    # 1 s of audio every 2 s (0.5x): the lag grows 1 s per chunk and passes stall_lag_s.
+    steps = [(2.0, _one_second()) for _ in range(60)]
+    handler = _fake_stream_handler(monkeypatch, steps, stall_lag_s=8.0)
+    with caplog.at_level("WARNING"):
+        chunks = list(handler.process(_TTSInput("a song")))
+    assert 5.0 <= _played_seconds(chunks, _FAKE_RATE) <= 12.0  # ended around chunk 9, not at 60
+    assert len(FakePocketTTSHandler.calls) == 0
+    assert handler._consecutive_failures == 0
+    assert len([r for r in caplog.records if "stall" in r.getMessage()]) == 1
+
+
+def test_trickle_before_any_block_was_spoken_fails_over_to_pocket(monkeypatch):
+    # Tiny first chunk (below a block), then a long gap: lag passes the budget with nothing played.
+    steps = [(0.0, b"\x00\x00"), (30.0, b"\x00\x00")]
+    handler = _fake_stream_handler(monkeypatch, steps, stall_lag_s=8.0)
+    chunks = list(handler.process(_TTSInput("a song")))
+    assert len(FakePocketTTSHandler.calls) == 1
+    assert handler._consecutive_failures == 1
+
+
+def test_max_duration_s_is_accepted_but_no_longer_caps_anything(monkeypatch, caplog):
+    steps = [(1.0, _one_second()) for _ in range(30)]  # real time, 30 s, "cap" 1 s
+    with caplog.at_level("WARNING"):
+        handler = _fake_stream_handler(monkeypatch, steps, max_duration_s=1.0)
+    chunks = list(handler.process(_TTSInput("a song")))
+    assert _played_seconds(chunks, _FAKE_RATE) >= 29.9
+    assert len(FakePocketTTSHandler.calls) == 0
+    assert len([r for r in caplog.records if "max_duration_s" in r.getMessage() and "ignored" in r.getMessage()]) == 1
+
+
+# ── style channel: "instructions" (default) vs "prefix" (VoxCPM2 on audio.cpp) ──
+# audio.cpp's VoxCPM2 ignores `instructions`; its style control is a parenthesised
+# description at the very start of the input text. Plus `extra_body`: a JSON object
+# merged verbatim into the request (e.g. VoxCPM2 sampling `options`).
+
+
+def _capture_one(handler_kwargs, tts_input, voices_response=None):
+    captured: list = []
+    pcm_bytes = np.zeros(3000, dtype="<i2").tobytes()
+    server = _StubServer(_make_capturing_handler_cls(captured, pcm_bytes, voices_response=voices_response))
+    try:
+        handler = _make_handler(base_url=server.base_url, **handler_kwargs)
+        list(handler.process(tts_input))
+    finally:
+        server.close()
+    assert len(captured) == 1
+    return captured[0]
+
+
+_ACCEPTS = {"voices": [], "accepts_instructions": True}
+
+
+def test_default_style_channel_sends_instructions_and_plain_input():
+    body = _capture_one({}, _AffectTTSInput("hello", "their backup is gone - serious"), _ACCEPTS)
+    assert body["instructions"] == "their backup is gone - serious"
+    assert body["input"] == "hello"
+
+
+def test_prefix_channel_uses_text_after_last_separator_and_sends_no_instructions():
+    body = _capture_one(
+        {"style_channel": "prefix"},
+        _AffectTTSInput("hello", "their backup is gone - serious, measured"),
+        _ACCEPTS,
+    )
+    assert body["input"] == "(serious, measured) hello"
+    assert "instructions" not in body
+
+
+def test_prefix_channel_ignores_accepts_instructions_false():
+    body = _capture_one(
+        {"style_channel": "prefix"},
+        _AffectTTSInput("hello", "x - warm"),
+        {"voices": [], "accepts_instructions": False},
+    )
+    assert body["input"] == "(warm) hello"
+
+
+def test_prefix_channel_splits_on_the_last_separator_and_on_en_em_dashes():
+    body = _capture_one({"style_channel": "prefix"}, _AffectTTSInput("hi", "a - b – c — dry, slow"))
+    assert body["input"] == "(dry, slow) hi"
+
+
+def test_prefix_channel_note_without_separator_is_used_whole():
+    body = _capture_one({"style_channel": "prefix"}, _AffectTTSInput("hi", "gentle"))
+    assert body["input"] == "(gentle) hi"
+
+
+def test_prefix_channel_empty_tail_falls_back_to_whole_note():
+    body = _capture_one({"style_channel": "prefix"}, _AffectTTSInput("hi", "calm and low -  "))
+    assert body["input"] == "(calm and low -) hi"
+
+
+def test_prefix_channel_operator_instructions_win_and_are_used_whole():
+    body = _capture_one(
+        {"style_channel": "prefix", "instructions": "slow - and soft"},
+        _AffectTTSInput("hello", "x - loud"),
+    )
+    assert body["input"] == "(slow - and soft) hello"
+    assert "instructions" not in body
+
+
+def test_prefix_channel_strips_parentheses_from_the_style():
+    body = _capture_one({"style_channel": "prefix"}, _AffectTTSInput("hello", "a - (very) warm)"))
+    assert body["input"] == "(very warm) hello"
+
+
+def test_prefix_channel_style_only_parentheses_means_no_prefix():
+    body = _capture_one({"style_channel": "prefix"}, _AffectTTSInput("hello", "()"))
+    assert body["input"] == "hello"
+
+
+def test_prefix_channel_no_affect_no_prefix():
+    body = _capture_one({"style_channel": "prefix"}, _TTSInput("hello"))
+    assert body["input"] == "hello"
+
+
+def test_prefix_channel_runon_cap_uses_spoken_text_not_the_prefixed_input():
+    # cap = 2 + 7/7 = 3 s from the 7 spoken chars; 4 s arrives in one read. A 100-char
+    # style prefix would loosen the cap to ~17 s and nothing would be cut/failed over.
+    server = _StubServer(_make_scripted_handler_cls([(0, _sine_pcm(4.0, 1000))]))
+    try:
+        handler = _make_handler(
+            base_url=server.base_url,
+            style_channel="prefix",
+            runon_chars_per_s=7.0,
+            source_sample_rate=1000,
+        )
+        list(handler.process(_AffectTTSInput("x" * 7, "why - " + "very slow " * 10)))
+        assert len(FakePocketTTSHandler.calls) == 1
+        assert handler._consecutive_failures == 1
+    finally:
+        server.close()
+
+
+def test_prefix_channel_puts_exactly_one_space_and_collapses_doubled_spaces():
+    body = _capture_one({"style_channel": "prefix"}, _AffectTTSInput("  hello   there  friend", "x - warm"))
+    assert body["input"] == "(warm) hello there friend"
+
+
+def test_runon_cut_fades_out_log_format_and_keeps_audio_to_the_bound(caplog):
+    # 12 s of loud audio, cap 3 s (floor): the played audio ends within the bound and fades to ~0.
+    server = _StubServer(_make_happy_handler_cls(_sine_pcm(12.0, 24000), writes=120))
+    try:
+        handler = _make_handler(base_url=server.base_url, runon_chars_per_s=7.0)
+        with caplog.at_level("WARNING"):
+            chunks = list(handler.process(_TTSInput("x" * 7)))
+        played = np.concatenate(chunks)
+        assert 2.5 <= len(played) / 16000 <= 3.2
+        nz = np.nonzero(played)[0]
+        assert abs(int(played[nz[-1]])) < 300  # faded, not a hard edge
+        msgs = [r.getMessage() for r in caplog.records if "run-on cut: expected<=3.0s got>3.0s" in r.getMessage()]
+        assert len(msgs) == 1 and "input=" in msgs[0] and "voice=" in msgs[0]
+    finally:
+        server.close()
+
+
+def test_runon_guard_leaves_a_normal_and_a_slow_long_line_untouched():
+    # normal: 40 chars, 3.3 s (cap 7.7 s); slow-but-legit: 118 chars at 0.14 s/char = 16.5 s (cap 18.9 s)
+    for chars, secs in ((40, 3.3), (118, 16.5)):
+        server = _StubServer(_make_happy_handler_cls(_sine_pcm(secs, 24000), writes=int(secs * 10)))
+        try:
+            handler = _make_handler(base_url=server.base_url, runon_chars_per_s=7.0)
+            chunks = list(handler.process(_TTSInput("x" * chars)))
+            assert _played_seconds(chunks) >= secs - 0.1
+        finally:
+            server.close()
+
+
+def test_invalid_style_channel_is_a_startup_error():
+    with pytest.raises(ValueError, match=r"remote_speech_style_channel.*instructions.*prefix"):
+        _make_handler(base_url="http://127.0.0.1:1", style_channel="bogus")
+
+
+def test_extra_body_is_merged_into_the_payload():
+    body = _capture_one(
+        {"extra_body": '{"options": {"guidance_scale": 3.0, "num_inference_steps": 10}}'},
+        _TTSInput("hello"),
+    )
+    assert body["options"] == {"guidance_scale": 3.0, "num_inference_steps": 10}
+    assert body["input"] == "hello"
+    assert body["response_format"] == "pcm"
+
+
+def test_extra_body_default_adds_nothing():
+    body = _capture_one({}, _TTSInput("hello"))
+    assert set(body) == {"model", "input", "response_format"}
+
+
+@pytest.mark.parametrize("key", ["model", "input", "voice", "response_format", "stream_format", "instructions"])
+def test_extra_body_refuses_keys_owned_by_other_flags(key):
+    with pytest.raises(ValueError, match=key):
+        _make_handler(base_url="http://127.0.0.1:1", extra_body=json.dumps({key: "x"}))
+
+
+@pytest.mark.parametrize("bad", ["{not json", "[1, 2]", '"s"', "3"])
+def test_extra_body_bad_json_or_non_object_is_a_startup_error(bad):
+    with pytest.raises(ValueError, match="remote_speech_extra_body"):
+        _make_handler(base_url="http://127.0.0.1:1", extra_body=bad)
+
+
+def test_style_channel_and_extra_body_travel_through_the_real_rename_args_path():
+    """Same seam as the crash-loop test above: real arguments class -> real
+    rename_args -> handler constructed from exactly those setup kwargs."""
+    _install_s2s_pipeline_stubs()
+    from patches.remote_speech_tts_arguments import RemoteSpeechTTSHandlerArguments
+    from patches.s2s_pipeline import rename_args
+
+    args = RemoteSpeechTTSHandlerArguments(
+        remote_speech_style_channel="prefix",
+        remote_speech_extra_body='{"options": {"guidance_scale": 3.0}}',
+    )
+    rename_args(args, "remote_speech")
+    kwargs = dict(args.__dict__)
+    assert kwargs["style_channel"] == "prefix"
+    assert kwargs["extra_body"] == '{"options": {"guidance_scale": 3.0}}'
+
+    captured: list = []
+    server = _StubServer(_make_capturing_handler_cls(captured, np.zeros(3000, dtype="<i2").tobytes()))
+    try:
+        kwargs.update(base_url=server.base_url, pocket_kwargs={"voice": "jean"}, connect_timeout_s=0.3)
+        handler = rsh.RemoteSpeechTTSHandler(
+            Event(), queue_in=Queue(), queue_out=Queue(), setup_args=(Event(),), setup_kwargs=kwargs
+        )
+        list(handler.process(_AffectTTSInput("hello", "why - soft")))
+    finally:
+        server.close()
+    assert captured[0]["input"] == "(soft) hello"
+    assert captured[0]["options"] == {"guidance_scale": 3.0}
+    assert "instructions" not in captured[0]
+
+
+def test_prefix_channel_tag_in_reply_text_leaves_note_and_prefix_untouched():
+    body = _capture_one(
+        {"style_channel": "prefix"},
+        _AffectTTSInput("[sigh] I'm sorry.", "their backup is gone - sad and sorry, slow pace"),
+    )
+    assert body["input"] == "(sad and sorry, slow pace) [sigh] I'm sorry."
+
+
+# ── device persona: per-request voice and speaker cues ───────────────────
+# (docs/plans/device-persona-tier_spec.md §3-4, maintainer notes, not in the public export)
+
+from patches import speaker_tags as _speaker_tags  # noqa: E402
+
+
+class _SegmentInput(_TTSInput):
+    """Stands in for lm_output_processor.AffectTTSInput on a device-persona turn."""
+
+    def __init__(self, text, voice=None, speaker=None, speaker_cue=False, cancel_generation=None):
+        super().__init__(text)
+        self.affect = None
+        self.voice = voice
+        self.speaker = speaker
+        self.speaker_cue = speaker_cue
+        self.cancel_generation = cancel_generation
+
+
+def _capture_run(inputs, **overrides):
+    captured: list = []
+    pcm_bytes = np.zeros(3000, dtype="<i2").tobytes()
+    server = _StubServer(_make_capturing_handler_cls(captured, pcm_bytes))
+    try:
+        handler = _make_handler(base_url=server.base_url, **overrides)
+        handler.voice = "voice-house"
+        outs = [list(handler.process(item)) for item in inputs]
+    finally:
+        server.close()
+    return captured, outs
+
+
+def test_input_voice_is_sent_per_request_and_server_voice_otherwise():
+    captured, _ = _capture_run([_SegmentInput("one", voice="voice-b"), _SegmentInput("two"), _TTSInput("three")])
+    assert [c["voice"] for c in captured] == ["voice-b", "voice-house", "voice-house"]
+
+
+def test_speaker_cue_is_yielded_before_the_segment_audio():
+    _, outs = _capture_run([_SegmentInput("one", voice="voice-b", speaker="Bravo", speaker_cue=True, cancel_generation=4),
+                            _SegmentInput("two", voice="voice-b", speaker="Bravo", speaker_cue=False)])
+    first, second = outs
+    assert isinstance(first[0], _speaker_tags.SpeakerCue)
+    assert first[0].frame() == {"type": "speaker", "name": "Bravo"} and first[0].cancel_generation == 4
+    assert len(first) > 1 and all(not isinstance(x, _speaker_tags.SpeakerCue) for x in first[1:])
+    assert all(not isinstance(x, _speaker_tags.SpeakerCue) for x in second)
+
+
+def test_null_speaker_cue_names_the_persona_voice():
+    _, outs = _capture_run([_SegmentInput("one", speaker=None, speaker_cue=True)])
+    assert outs[0][0].frame() == {"type": "speaker", "name": None}
+
+
+def test_cue_is_still_sent_when_the_segment_falls_back_to_pocket():
+    handler = _make_handler(base_url=None)
+    out = list(handler.process(_SegmentInput("one", voice="voice-b", speaker="Charlie", speaker_cue=True)))
+    assert isinstance(out[0], _speaker_tags.SpeakerCue)
+    assert out[0].name == "Charlie"

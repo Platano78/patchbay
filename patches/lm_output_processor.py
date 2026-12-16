@@ -1,3 +1,5 @@
+# Modified from huggingface/speech-to-speech (Apache-2.0; see LICENSES/Apache-2.0.txt).
+# This file has been changed from the upstream original by the Patchbay patch pack.
 """
 LLM Output Processor
 
@@ -8,27 +10,63 @@ Intercepts LLM output to:
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
 import random
 from collections.abc import Iterator
 from queue import Queue
+from typing import Any
 
 from openai.types.realtime.conversation_item import RealtimeConversationItemFunctionCallOutput
-
-from speech_to_speech import filler_clips, voice_affect, voice_tools
+from speech_to_speech import device_persona, filler_clips, voice_affect, voice_tools
+from speech_to_speech.speaker_tags import SpeakerTagTracker
 from speech_to_speech.baseHandler import BaseHandler
+from speech_to_speech.LLM.chat import make_user_message
 from speech_to_speech.pipeline.events import AssistantTextEvent, ResponseFailedEvent, TokenUsageEvent
 from speech_to_speech.pipeline.cancel_scope import CancelScope
 from speech_to_speech.pipeline.handler_types import LLMOut, TTSIn
 from speech_to_speech.pipeline.messages import EndOfResponse, GenerateResponseRequest, LLMResponseChunk, TokenUsage, TTSInput
 from speech_to_speech.pipeline.queue_types import TextEventItem, TextPromptItem
 from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
+from speech_to_speech.promise_guard import ends_with_unkept_promise
 from speech_to_speech.turn_stats import turn_stats
 from speech_to_speech.utils.utils import _generate_id, response_wants_audio
 
 logger = logging.getLogger(__name__)
+
+
+class _RequestScopedChat:
+    """Expose extra messages to one generation while keeping shared history clean.
+
+    The language-model handler builds its request from a snapshot, not from
+    ``to_transformers_chat``: the chat-completions path does
+    ``runtime_config.chat.copy()`` (base_openai_compatible_language_model.py).
+    So both are covered: ``copy()`` returns a snapshot of the real chat with the
+    request-local messages added to the snapshot only, and
+    ``to_transformers_chat`` appends them for backends that serialize directly.
+    All writes and other chat operations still delegate to the persistent chat,
+    which never receives the request-local messages.
+    """
+
+    def __init__(self, chat: Any, messages: list[dict[str, str]]) -> None:
+        self._chat = chat
+        self._messages = messages
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._chat, name)
+
+    def copy(self) -> Any:
+        clone = self._chat.copy()
+        for message in self._messages:
+            clone.add_item(make_user_message(message["content"]))
+        return clone
+
+    def to_transformers_chat(self) -> list[dict[str, Any]]:
+        messages = list(self._chat.to_transformers_chat())
+        messages.extend(self._messages)
+        return messages
 
 
 class AffectTTSInput(TTSInput):
@@ -46,6 +84,13 @@ class AffectTTSInput(TTSInput):
     """
 
     affect: str | None = None
+    # Device persona tier, see docs/plans/device-persona-tier_spec.md (maintainer notes, not in the public export).
+    # The voice this text is spoken in (None = the TTS handler's own voice), and
+    # for a persona with several speakers, who speaks it and whether the clients must be told
+    # (``speaker_cue``) before its audio. Read with getattr, like ``affect``.
+    voice: str | None = None
+    speaker: str | None = None
+    speaker_cue: bool = False
 
 
 # Tool-call filler phrases: a "let me check" alone gets stale on repeat tool
@@ -273,6 +318,8 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn]):
         # its own inherits the turn's last-seen affect (a tool-call follow-up
         # generation reuses the same turn_id and may or may not repeat one).
         self._affect_tracker = voice_affect.TurnAffectTracker()
+        # Turn whose affect note is already logged (one INFO line per turn).
+        self._affect_logged_turn: object = object()
         # Empty-follow-up guard. Per-generation: did it carry tool calls /
         # speakable text. _awaiting_followup is set at the end of a generation
         # that ran tools and queued a follow-up (the tool chunk itself, for its
@@ -282,6 +329,18 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn]):
         self._gen_spoke = False
         self._pending_followup: tuple[LLMResponseChunk, list[str]] | None = None
         self._awaiting_followup: tuple[LLMResponseChunk, list[str]] | None = None
+        # Capture the complete text of each streamed generation so the promise
+        # guard runs only after the first reply has finished streaming.
+        self._promise_text_key: tuple[object, object, object] | None = None
+        self._promise_text = ""
+        self._promise_context: LLMResponseChunk | None = None
+        self._promise_followup_turn_id: str | None = None
+        # Per-reply speaker-tag parser, only for a persona (device or shared) that declares speakers. Keyed by
+        # (turn_id, turn_revision) like _promise_text_key; the profile is snapshotted when the
+        # reply starts, so clearing the persona mid-reply cannot let its tags through.
+        self._speaker_key: object = object()
+        self._speaker_tracker: SpeakerTagTracker | None = None
+        self._speaker_profile: dict[str, Any] | None = None
 
     def _reset_followup_guard(self) -> None:
         """Forget all empty-follow-up state (a discarded stale/cancelled
@@ -298,6 +357,20 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn]):
 
     def _generation_is_stale(self, gen: int | None) -> bool:
         return gen is not None and self.cancel_scope is not None and self.cancel_scope.is_stale(gen)
+
+    def _log_affect(self, turn_id, affect: str | None, spoken: str) -> None:
+        """One INFO line per turn: the delivery note the brain chose (or
+        "none") and any sound tags, so a conversation can be read back against
+        what was heard. Later chunks of the turn log only new tags."""
+        tags = [t for t in voice_affect.TAGS if f"[{t}]" in spoken]
+        if turn_id != self._affect_logged_turn:
+            self._affect_logged_turn = turn_id
+            line = f"Voice affect (turn={turn_id}): {affect or 'none'}"
+            if tags:
+                line += " | tags: " + ", ".join(tags)
+            logger.info(line)
+        elif tags:
+            logger.info(f"Voice affect (turn={turn_id}): tags: {', '.join(tags)}")
 
     def _next_tool_round(self, turn_id: str | None) -> int:
         """Return the 1-based round number for a tool-carrying chunk within
@@ -424,7 +497,13 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn]):
                             )
                         continue
                 try:
-                    result = voice_tools.execute(tool_call.name, args)
+                    execute_for_turn = getattr(voice_tools, "execute_for_turn", None)
+                    if execute_for_turn is None:
+                        result = voice_tools.execute(tool_call.name, args)
+                    else:
+                        result = execute_for_turn(
+                            tool_call.name, args, lm_output.turn_id, lm_output.turn_revision
+                        )
                     # Recorded only after a run that did not raise: a call that
                     # failed may be retried.
                     if signature is not None:
@@ -496,16 +575,137 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn]):
                 )
             )
         turn_stats.on_tts_input()
-        return TTSInput(
+        return self._plain_input(
+            tool_chunk.runtime_config,
             text=_EMPTY_FOLLOWUP_LINE,
             language_code=tool_chunk.language_code,
-            runtime_config=tool_chunk.runtime_config,
             response=tool_chunk.response,
             turn_id=eor.turn_id,
             turn_revision=eor.turn_revision,
             speech_stopped_at_s=None,
             cancel_generation=eor.cancel_generation,
         )
+
+    def _queue_promise_followup(self, eor: EndOfResponse) -> bool:
+        """Queue one same-turn generation when a tool-less reply ends on a promise."""
+        turn_id = eor.turn_id
+        context = self._promise_context
+        final_text = self._promise_text.strip()
+        generation_key = (eor.turn_id, eor.turn_revision, eor.cancel_generation)
+        if generation_key != self._promise_text_key or context is None or not final_text:
+            return False
+        if self._promise_followup_turn_id == turn_id:
+            return False
+        if eor.error:
+            return False
+        if self._gen_had_tools or (self._tool_turn_id == turn_id and self._tool_rounds_this_turn):
+            return False
+        if not ends_with_unkept_promise(final_text):
+            return False
+        try:  # the server already ran this utterance's tool; its spoken line ("I'm still making ...") is not a promise
+            if voice_tools.server_handled_tools():
+                return False
+        except AttributeError:
+            pass
+        if self.text_prompt_queue is None:
+            return False
+
+        # The honest exit matters: when no tool fits (a mangled agent name, an unclear ask) "deliver it" alone
+        # made the model repeat the promise (G9 2026-12-15).
+        nudge = ("Do it now in this reply: deliver what you just said, calling the tool if one is needed. If you "
+                 "cannot, say plainly in one short sentence that you have not done it and ask what they meant. "
+                 "Do not promise it again.")
+        try:
+            followup_config = copy.copy(context.runtime_config)
+            # object.__setattr__: RuntimeConfig is pydantic (validate_assignment, chat: Chat) and
+            # the proxy is duck-typed on purpose; the copy's other fields stay shared.
+            object.__setattr__(followup_config, "chat", _RequestScopedChat(
+                context.runtime_config.chat,
+                [{"role": "user", "content": nudge}],
+            ))
+            # Mark before enqueueing: a queue implementation that raises or a
+            # repeated EOR must never cause a second forced generation.
+            self._promise_followup_turn_id = turn_id
+            self.text_prompt_queue.put(
+                GenerateResponseRequest(
+                    runtime_config=followup_config,
+                    turn_id=context.turn_id,
+                    turn_revision=context.turn_revision,
+                    speech_stopped_at_s=None,
+                )
+            )
+            turn_stats.note_followup_pending()
+            logger.info("LMOutputProcessor: queued promise follow-up for turn=%s", turn_id)
+            return True
+        except Exception:
+            logger.exception("LMOutputProcessor: failed to enqueue promise follow-up for turn=%s", turn_id)
+            return False
+
+    def _speaker_profile_for(self, lm_output: Any) -> dict[str, Any] | None:
+        """The device profile this reply runs under: snapshotted at the reply's first chunk."""
+        key = (lm_output.turn_id, lm_output.turn_revision)
+        if key == self._speaker_key and self._speaker_profile is not None:
+            return self._speaker_profile
+        profile = device_persona.speaker_profile_for_runtime_config(lm_output.runtime_config)
+        self._speaker_key = key
+        self._speaker_profile = profile
+        self._speaker_tracker = None
+        if profile is not None and profile["speakers"]:
+            keep = voice_affect.TAGS if voice_affect.ENABLED else ()
+            self._speaker_tracker = SpeakerTagTracker(list(profile["speakers"]), keep=keep)
+        return profile
+
+    @staticmethod
+    def _segment_input(context: Any, segment: Any, profile: dict[str, Any], affect: str | None) -> TTSInput:
+        voice = (profile["speakers"].get(segment.name) if segment.name else "") or profile["voice"] or None
+        return AffectTTSInput(
+            text=segment.text,
+            language_code=context.language_code,
+            runtime_config=context.runtime_config,
+            response=context.response,
+            turn_id=context.turn_id,
+            turn_revision=context.turn_revision,
+            speech_stopped_at_s=context.speech_stopped_at_s,
+            cancel_generation=context.cancel_generation,
+            affect=affect,
+            voice=voice,
+            speaker=segment.name,
+            speaker_cue=segment.cue,
+        )
+
+    def _flush_speakers(self, eor: EndOfResponse) -> Iterator[TTSIn]:
+        """End of a generation: release (or drop) a tag fragment still held open, so nothing of
+        the reply is lost and no half tag is ever spoken."""
+        context = self._promise_context
+        if (self._speaker_tracker is None or (eor.turn_id, eor.turn_revision) != self._speaker_key
+                or context is None or context.turn_id != eor.turn_id):
+            return
+        profile = self._speaker_profile
+        segments = self._speaker_tracker.finish()
+        if not segments or profile is None:
+            return
+        if self.text_output_queue is not None:
+            self.text_output_queue.put(
+                AssistantTextEvent(
+                    text=" ".join(seg.text for seg in segments),
+                    turn_id=eor.turn_id,
+                    turn_revision=eor.turn_revision,
+                    cancel_generation=eor.cancel_generation,
+                )
+            )
+        if response_wants_audio(context.response):
+            for segment in segments:
+                turn_stats.on_tts_input()
+                yield self._segment_input(context, segment, profile, None)
+
+    @staticmethod
+    def _plain_input(runtime_config: Any, **fields: Any) -> TTSInput:
+        """Server-side lines (fillers, the empty-follow-up line): in the device's voice on a
+        device-persona turn, otherwise exactly the plain input they always were."""
+        profile = device_persona.profile_for_runtime_config(runtime_config)
+        if profile and profile.get("voice"):
+            return AffectTTSInput(runtime_config=runtime_config, voice=profile["voice"], **fields)
+        return TTSInput(runtime_config=runtime_config, **fields)
 
     def process(self, lm_output: LLMOut) -> Iterator[TTSIn]:
         """
@@ -553,6 +753,8 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn]):
                 self._reset_followup_guard()
                 return
             turn_stats.end_of_response()
+            yield from self._flush_speakers(lm_output)
+            self._queue_promise_followup(lm_output)
             fallback = self._check_empty_followup(lm_output)
             if fallback is not None:
                 yield fallback
@@ -590,6 +792,16 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn]):
             return
 
         turn_stats.on_llm_chunk(lm_output.speech_stopped_at_s)
+        generation_key = (lm_output.turn_id, lm_output.turn_revision, lm_output.cancel_generation)
+        if generation_key != self._promise_text_key:
+            self._promise_text_key = generation_key
+            self._promise_text = ""
+            self._promise_context = None
+            if self._promise_followup_turn_id != lm_output.turn_id:
+                self._promise_followup_turn_id = None
+        if lm_output.text:
+            self._promise_text += lm_output.text
+        self._promise_context = lm_output
         if lm_output.tools:
             self._gen_had_tools = True
 
@@ -609,21 +821,35 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn]):
             # feed() holds back a dangling opener rather than ever letting
             # half a marker reach speech. See TurnAffectTracker's docstring.
             text_for_speech, affect_for_turn = self._affect_tracker.feed(lm_output.turn_id, lm_output.text)
+        # A device persona with several speakers: split on the speaker tags, which never reach
+        # speech or clients. Every other turn passes through untouched.
+        profile = self._speaker_profile_for(lm_output)
+        segments = None
+        if self._speaker_tracker is not None:
+            segments = self._speaker_tracker.feed(text_for_speech or "")
+            text_for_speech = " ".join(seg.text for seg in segments)
         if text_for_speech and text_for_speech.strip():
             self._gen_spoke = True
+            if voice_affect.ENABLED:
+                self._log_affect(lm_output.turn_id, affect_for_turn, text_for_speech)
+
+        # Inline sound tags (VOICE_AFFECT_TAGS) go to TTS but never to clients.
+        text_for_clients = text_for_speech
+        if voice_affect.ENABLED and voice_affect.TAGS:
+            text_for_clients = voice_affect.strip_tags(text_for_speech)
 
         if self.text_output_queue is not None:
             event = AssistantTextEvent(
-                text=text_for_speech,
+                text=text_for_clients,
                 turn_id=lm_output.turn_id,
                 turn_revision=lm_output.turn_revision,
                 cancel_generation=lm_output.cancel_generation,
             )
             if lm_output.tools:
                 event.tools = lm_output.tools
-                logger.info(f"Sending to clients: text='{text_for_speech}', tools={[t.name for t in lm_output.tools]}")
+                logger.info(f"Sending to clients: text='{text_for_clients}', tools={[t.name for t in lm_output.tools]}")
             else:
-                logger.debug(f"Sending to clients: text='{text_for_speech}' (no tools)")
+                logger.debug(f"Sending to clients: text='{text_for_clients}' (no tools)")
             self.text_output_queue.put(event)
 
         if lm_output.tools and lm_output.runtime_config is not None:
@@ -656,10 +882,10 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn]):
                 elif filler is not None:
                     filler_clips.note_filler()
                     turn_stats.on_tts_input()
-                    yield TTSInput(
+                    yield self._plain_input(
+                        lm_output.runtime_config,
                         text=filler,
                         language_code=lm_output.language_code,
-                        runtime_config=lm_output.runtime_config,
                         response=lm_output.response,
                         turn_id=lm_output.turn_id,
                         turn_revision=lm_output.turn_revision,
@@ -674,6 +900,11 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn]):
             turn_stats.on_tts_input()
             if text_for_speech.strip() and not lm_output.tools:
                 self._set_model_spoke(lm_output.turn_id, True)
+            if segments is not None:
+                for segment in segments:
+                    yield self._segment_input(lm_output, segment, profile, affect_for_turn)
+                return
+            device_voice = {"voice": profile["voice"]} if profile is not None and profile["voice"] else {}
             yield AffectTTSInput(
                 text=text_for_speech,
                 language_code=lm_output.language_code,
@@ -684,4 +915,5 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn]):
                 speech_stopped_at_s=lm_output.speech_stopped_at_s,
                 cancel_generation=lm_output.cancel_generation,
                 affect=affect_for_turn,
+                **device_voice,
             )

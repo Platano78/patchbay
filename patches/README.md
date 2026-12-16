@@ -43,7 +43,9 @@ shared by both OpenAI-style handlers) instead of `responses-api`.
   module (`_extract_model_ids`, `MAX_PROBED_MODEL_IDS`), never the reverse —
   that's what keeps the CLI standalone. Also reachable live via
   `{"discover_brains": true}` over `config_set` (`brain_control.py`'s
-  `_config_set`), surfaced in the settings panel as "Scan for local models".
+  `_config_set`), surfaced in the settings panel as "Scan for local models",
+  which returns results and a snippet only: `brains.json` is read at
+  construction, so a pasted entry needs a pipeline restart.
 
 - `brain_lanes.py` — named lane TYPES for `brains.json` entries: a
   `brains.json` entry is a config blob (`base_url`, `model`, `api_key_file`,
@@ -77,8 +79,9 @@ shared by both OpenAI-style handlers) instead of `responses-api`.
   swapping the LLM backend (`client`/`model_name`/`_extra_body` — now on
   `BaseOpenAICompatibleHandler`, shared by both OpenAI-style handlers) live,
   updating the persona (`runtime_config.session.instructions`), and resetting
-  chat history. Loads brain definitions from
-  `$HOME/speech-to-speech/brains.json`. `_extra_body` is recomputed via
+  chat history. Loads brain definitions from the path in `BRAINS_JSON`
+  (default `$HOME/speech-to-speech/brains.json`; the shipped runbook and unit set `BRAINS_JSON` to the
+  repo's `brains.json`). `_extra_body` is recomputed via
   `BaseOpenAICompatibleHandler._build_extra_body(base_url,
   True, None)` (mirrors the base class's own `setup()` rule instead of
   reimplementing it) and a brain's API key can come from a literal `api_key`
@@ -91,7 +94,7 @@ shared by both OpenAI-style handlers) instead of `responses-api`.
 
   **Persona persistence (tiered).** Personas set from the settings panel are
   written to `$HOME/speech-to-speech/persona.json` (override with
-  `VOICE_PERSONA_FILE`) — outside the package, next to `brains.json` and the
+  `VOICE_PERSONA_FILE`) — outside the package, in the default sidecar directory (`brains.json` sits there only when `BRAINS_JSON` is unset) with the
   `voices/` sidecar, so a `pip install --upgrade` can't erase it.
 
   The effective persona is resolved per brain, most specific tier first:
@@ -112,10 +115,11 @@ shared by both OpenAI-style handlers) instead of `responses-api`.
   `hermes` -- each states what that lane is *for* (its role in the cockpit),
   never a claim about what a model behind it can or can't do, since the model
   running any given lane varies per deployment. An unrecognized or unkeyed
-  brain (e.g. a renamed or custom lane) has no preset and simply inherits
-  global → default.
+  brain with no recognised name and no `type` has no preset and simply inherits
+  global → default; an entry with a `type` resolves a preset by lane kind
+  after the name lookup.
 
-  On-disk shape (`version: 2`):
+  On-disk shape (`version: 2`; the file is written as `version: 3` once device settings or a verbosity are stored):
 
   ```json
   {"version": 2, "global": "…",
@@ -302,8 +306,9 @@ shared by both OpenAI-style handlers) instead of `responses-api`.
   on the panel toggle, or on a model pick) turns the gate off and reports why
   through `unavailable_reason`; a pick that cannot load changes nothing. Only
   a scoring failure after a successful load fails open (logged once, treated
-  as a permanent wake for the session), so a broken detector never bricks the
-  assistant. The module
+  as a permanent wake; the state is kept across new sessions until the pipeline
+  restarts), so a broken detector never bricks the assistant. The wake word is
+  not a microphone privacy control. The module
   itself never imports `openwakeword` at module scope (lazy import inside
   `_load_model`), so it stays importable/testable with the dependency
   absent. Failing open is only for a detector that breaks: if
@@ -314,7 +319,8 @@ shared by both OpenAI-style handlers) instead of `responses-api`.
   `available: false` plus that `unavailable_reason`, which the panel shows
   next to a greyed-out toggle.
 
-  Deploy prerequisite (only if the wake word is actually used):
+  Deploy prerequisite (only if the wake word is actually used; the pre-trained
+  models are CC BY-NC-SA 4.0, non-commercial, so check that licence first):
   `pip install openwakeword onnxruntime` into `$INSTALL_DIR/.venv`, then
   on openwakeword >=0.5 (what pip picks on Python 3.10/3.11) a one-time model download:
   `$INSTALL_DIR/.venv/bin/python3 -c "import openwakeword.utils; openwakeword.utils.download_models()"`.
@@ -323,9 +329,11 @@ shared by both OpenAI-style handlers) instead of `responses-api`.
   it); a bare model name like `hey_jarvis` is resolved to the bundled file.
   The model is loaded when the gate is enabled; if that fails the gate turns
   itself off and `unavailable_reason` names the model and the fix, rather than
-  failing open behind a toggle that reads as on. openWakeWord's
-  code is Apache-2.0, but those pre-trained models, `hey_jarvis` included,
-  are CC BY-NC-SA 4.0 — non-commercial use only. Client-side,
+  failing open behind a toggle that reads as on. Read this before installing:
+  openWakeWord's code is Apache-2.0, but its pre-trained models, `hey_jarvis`
+  included, are CC BY-NC-SA 4.0 — non-commercial use only (on Python 3.12+ the
+  installed wheel already bundles them). The loader selects the ONNX models, so
+  prefer ONNX custom models. Client-side,
   the webclient shows a `zzz — say "<phrase>" to wake` status while asleep
   and a status-bar flip + short two-tone chime on `wakeword_state: awake`.
 
@@ -405,6 +413,40 @@ shared by both OpenAI-style handlers) instead of `responses-api`.
   the system content) and dependency-free (stdlib only, no
   `speech_to_speech` import), like `think_filter.py`.
 
+- `device_persona.py` (new) — `speech_to_speech/device_persona.py`. The
+  device persona tier: a persona, voice, answer length (`short`/`middle`/
+  `unhinged`) and optional speaker map that apply only to the device that set
+  them (`config_set` with `persona_scope: "device"`, keyed by the sender's
+  `client_hello` device id, persisted in the persona store). A device with an
+  entry runs its turns on its own runtime config: its own conversation thread
+  and its persona as the instructions; every other client keeps the shared
+  config untouched. Also holds the global answer-length lever (`config_set
+  {verbosity}`, unset by default: no line, unchanged requests). Stdlib only;
+  the caller passes the turn origin in. Protocol:
+  `docs/contracts/ws-client-protocol.md` *Device persona tier*.
+
+- `reminders.py` (new) — `speech_to_speech/reminders.py`. Reminders and a
+  simple list kept server-side in one JSON file (`VOICE_REMINDERS_FILE`),
+  scoped to the asking device when it has a device persona, else shared. A
+  daemon thread fires due reminders as `reminder` frames to that device (held
+  and sent `late` on its next hello when it is away), speaks them when the floor
+  is quiet, and sends `reminders_upcoming` so a sleeping device can set its own
+  wake timer; `reminder_ack` closes or snoozes one. Also the time-word resolver
+  ("at 2", "in 20 minutes", "tomorrow morning"). Stdlib only. Protocol:
+  `docs/contracts/ws-client-protocol.md` *Reminders*.
+
+- `glance_cards.py` (new) — `speech_to_speech/glance_cards.py`. Renders the
+  small dark answer cards (weather, calendar, reminders, the list) as 466x466
+  JPEGs with Pillow, laid out inside the circle for a round screen.
+  `client_media.send_card` delivers them as `image_begin` with `source: "card"`.
+
+- `speaker_tags.py` (new) — `speech_to_speech/speaker_tags.py`. For a device
+  persona with several speakers: splits the streamed reply on `[Name]` tags
+  into per-speaker segments (each spoken in that speaker's voice by
+  `RemoteSpeechTTSHandler`, preceded on the wire by a `speaker` frame) and
+  guarantees no bracket is ever spoken or shown, whatever shape the model
+  writes the tag in or however the stream splits it. Stdlib only.
+
 - `voice_affect.py` (new) — `speech_to_speech/voice_affect.py`. Per-turn
   affect instruct seam The brain prefixes each
   reply with a short delivery note, `[affect: what this moment is - how it
@@ -420,11 +462,28 @@ shared by both OpenAI-style handlers) instead of `responses-api`.
   injects the note rule, `words` additionally asks the brain to write the
   reply in the register its own note names. Anything else fails closed to
   `off`.
+  `VOICE_AFFECT_CUE=full` (default `short`) asks the brain to write the
+  "how it should sound" half as emotion, pace, pitch, energy and emphasis
+  (the form VoxCPM2 was trained on; the length limit becomes twenty-five
+  words). `VOICE_AFFECT_TAGS` (default empty = off; needs `VOICE_AFFECT` on) is
+  a comma-separated list of inline sound tags without brackets, e.g.
+  `laughing,sigh,breath`; the brain may put at most one in a reply, and
+  `voice_affect.strip_tags()` removes them from the text sent to clients so
+  only the TTS receives them. Invalid names are dropped with a warning.
+  Both leave the rule text and the client text byte-identical when unset.
   An operator-set `instructions` (via `--remote_speech_instructions` or a
   live `config_set {speech_style: ...}`) always WINS over the per-turn
   affect — `speech_style` is surfaced in the cockpit panel and silently
   overriding it every turn would make the panel lie. A backend declaring
   `accepts_instructions: false` still receives nothing, as before.
+  `--remote_speech_style_channel prefix` (default `instructions`) is for servers
+  whose style control lives in the text, such as VoxCPM2 on audio.cpp, which
+  ignores `instructions`: the style is sent as `(style)` at the start of the
+  input instead (per-turn note: the part after its last ` - `; operator value:
+  whole; parentheses stripped), and `accepts_instructions` is not consulted.
+  `--remote_speech_extra_body '<json>'` merges a JSON object verbatim into the
+  request (e.g. `{"options": {"guidance_scale": 3.0}}`); `model`, `input`,
+  `voice`, `response_format`, `stream_format` and `instructions` are refused.
   The extracted note is sanitised before it can reach the wire (control
   characters collapsed, capped at 120 chars on a word boundary).
   ⚠ The marker is extracted at the `LLMResponseChunk` boundary, but the LM
@@ -443,6 +502,18 @@ shared by both OpenAI-style handlers) instead of `responses-api`.
   not an event generator.
   Dependency-free (stdlib only, no `speech_to_speech` import), like
   `voice_rules.py`/`think_filter.py`.
+
+- `client_status.py` (new) — `speech_to_speech/client_status.py`. Per-device
+  status reported by clients: `{"type":"client_status","device":..,
+  "battery_pct":..,"charging":..,"external_power":..}` text frames, kept
+  per device name (at most 8, oldest dropped) and merged onto the previous
+  report. `note_input(client_id)` records whose audio or push-to-talk came
+  last; `disconnected(client_id)` marks that client's devices gone (kept an
+  hour, spoken as "not connected now"). `describe()` feeds the always-armed
+  `get_device_battery` voice tool, and appends the web app's battery from
+  `phone_context` when it is under 30 minutes old. Dependency-free.
+  `VOICE_CLIENT_STATUS=off` disables it. Wired into
+  `websocket_streamer.py` (frame, input notes, disconnect).
 
 - `phone_context.py` (new) — `speech_to_speech/phone_context.py`. Ambient
   phone context: the webclient (shipped separately) sends opt-in
@@ -529,18 +600,18 @@ shared by both OpenAI-style handlers) instead of `responses-api`.
 
 ## Why there is no shared helper module
 
-Modules in this pack do import each other, but only by their installed
+Modules in this pack do import each other, usually by their installed
 name — `from speech_to_speech import brain_lanes`, `from
-speech_to_speech.think_filter import ThinkTagFilter` — never relatively and
-never from `patches`. `patches/test_apply_pack.py` enforces that every such
+speech_to_speech.think_filter import ThinkTagFilter` — with some relative
+sibling imports (for example `from .agent_names import ...`), and never from `patches`. `patches/test_apply_pack.py` enforces that every such
 sibling import names a module `apply.sh` actually ships, and that no shipped
 module imports the `patches` package. What there deliberately is not is a
 `_utils.py` / `_env.py` for the small things several of them do alike.
 Three reasons, in order of how expensive it is to learn them the hard way:
 
 1. **The pack does not deploy to one place.** `apply.sh` copies these files
-   into five different packages — `$PKG/`, `$PKG/connections/`, `$PKG/LLM/`,
-   `$PKG/TTS/` and `$PKG/arguments_classes/`. No relative import spans those.
+   into seven different packages — `$PKG/`, `$PKG/connections/`, `$PKG/LLM/`,
+   `$PKG/TTS/`, `$PKG/STT/`, `$PKG/VAD/` and `$PKG/arguments_classes/`. No relative import spans those.
    The only import that would is `from speech_to_speech import ...`, which
    brings us to:
 2. **Several modules are deliberately dependency-light** — no
@@ -690,9 +761,10 @@ WebSocket — need to run over TLS to fix this.
      `wss://192.0.2.50:9443`. Stored in that browser's `localStorage`;
      "Use default" clears it and returns to the derived URL.
    - **`?ws=` query parameter**, e.g.
-     `https://192.0.2.50:8771/?ws=wss://192.0.2.50:9443`. Handy for a
-     one-off or for sharing a working link; it is persisted the same way, so
-     later visits without the parameter keep using it.
+     `https://192.0.2.50:8771/?ws=wss://192.0.2.50:9443`. Treat
+     `?ws=` links as trusted configuration: it is persisted, so later visits keep
+     using it, and it changes where this browser sends microphone audio, shared media
+     and enabled phone context. Check the destination before opening a link.
 
    A failed connection now names the URL it tried and the likely cause, both
    in the diagnostics log and next to that settings field. **There is
@@ -768,9 +840,10 @@ that out the hard way:
 ```bash
 bash patches/apply.sh --dry-run              # preview; writes nothing
 
-# write somewhere else entirely -- the package subdirectories must exist first
-mkdir -p /tmp/staging/connections /tmp/staging/LLM /tmp/staging/TTS /tmp/staging/arguments_classes
-bash patches/apply.sh --dest /tmp/staging
+# write somewhere else entirely -- every package subdirectory must exist first
+stage=$(mktemp -d)
+mkdir -p "$stage"/{connections,LLM,TTS,STT,VAD,arguments_classes}
+bash patches/apply.sh --dest "$stage"
 ```
 
 `--dry-run` prints one line per file marked `new`, `unchanged`, or
@@ -799,8 +872,14 @@ bash patches/apply.sh
 sudo systemctl restart patchbay
 ```
 
-To go further and return the framework itself to pristine upstream, discard the overlay
-in the install tree (`$INSTALL_DIR` is an editable checkout, so this is a plain revert):
+Re-applying an older pack leaves behind any file the newer pack added (and
+`PATCH_VERSION`); those are new files, not upstream ones, and are harmless until
+something imports them. To go further and return the framework's own files to
+pristine upstream, discard the overlay in the install tree (`$INSTALL_DIR` is an
+editable checkout, so this is a plain revert). This does not delete the new,
+untracked files `apply.sh` added; for a fully pristine tree, make a fresh
+checkout with `setup.sh` into a new `INSTALL_DIR` and keep the existing one
+until the new one works.
 
 This throws away every uncommitted change under `src/speech_to_speech`, including
 edits you made yourself, not only what `apply.sh` copied in. First run
@@ -813,18 +892,24 @@ git checkout -- src/speech_to_speech
 sudo systemctl restart patchbay
 ```
 
-Before a risky deploy, snapshot the two trees that a deploy actually touches, so you can
-restore without a network fetch:
+`apply.sh` already saves the files it is about to overwrite, as
+`/tmp/pipeline-backup-<stamp>.tar.gz`, and prints the exact restore command. That
+archive holds paths relative to the package directory, so restore it with the
+`-C` destination `apply.sh` printed (the `src/speech_to_speech` directory), not
+`$INSTALL_DIR`.
+
+Before a risky deploy you can also snapshot the whole trees, under a different
+name so the two kinds of archive are not confused:
 
 ```bash
-tar czf /tmp/pipeline-backup-$(date +%Y%m%d-%H%M%S).tar.gz -C "$INSTALL_DIR" src/speech_to_speech
+tar czf /tmp/install-root-backup-$(date +%Y%m%d-%H%M%S).tar.gz -C "$INSTALL_DIR" src/speech_to_speech
 tar czf /tmp/webclient-backup-$(date +%Y%m%d-%H%M%S).tar.gz -C <patchbay-repo> webclient
 ```
 
-To restore one of those snapshots, extract it back over the same tree and restart:
+To restore those snapshots, extract each back over the same tree and restart:
 
 ```bash
-tar xzf /tmp/pipeline-backup-<stamp>.tar.gz -C "$INSTALL_DIR"
+tar xzf /tmp/install-root-backup-<stamp>.tar.gz -C "$INSTALL_DIR"
 sudo systemctl restart patchbay
 
 tar xzf /tmp/webclient-backup-<stamp>.tar.gz -C <patchbay-repo>

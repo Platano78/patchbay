@@ -31,9 +31,12 @@ conditioning, never a paralinguistic event. See Law 10 in
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 AFFECT_RULE = (
     "Begin every reply with a delivery note in square brackets: "
@@ -82,6 +85,46 @@ def _parse(raw: str | None) -> str:
 STATE = _parse(os.environ.get("VOICE_AFFECT"))
 ENABLED = STATE != "off"
 
+# VOICE_AFFECT_CUE: "short" (default; the rule text is exactly AFFECT_RULE) or
+# "full" (the brain writes the how-it-sounds half as emotion, pace, pitch,
+# energy, emphasis -- the form VoxCPM2 was trained on). Anything else -> short.
+CUE = "full" if os.environ.get("VOICE_AFFECT_CUE", "").strip().lower() == "full" else "short"
+
+AFFECT_FULL_CUE_RULE = (
+    " Write the part after the dash as a delivery description: the emotion, "
+    "then pace, pitch, energy and emphasis, e.g. [affect: their backup is "
+    "gone - sad and sorry, slow pace, low pitch, very low energy, soft]."
+)
+
+_TAG_NAME_RE = re.compile(r"[A-Za-z][A-Za-z-]{0,30}")
+
+
+def _parse_tags(raw: str | None) -> tuple[str, ...]:
+    """``VOICE_AFFECT_TAGS`` parsing: comma-separated tag names without
+    brackets. Names not matching ``[A-Za-z][A-Za-z-]{0,30}`` are dropped with
+    one warning (fail closed); duplicates collapse. Never raises."""
+    if not raw or not raw.strip():
+        return ()
+    names: list[str] = []
+    bad: list[str] = []
+    for part in raw.split(","):
+        name = part.strip()
+        if not name:
+            continue
+        if _TAG_NAME_RE.fullmatch(name):
+            if name not in names:
+                names.append(name)
+        else:
+            bad.append(name)
+    if bad:
+        logger.warning("VOICE_AFFECT_TAGS: ignoring invalid tag names %r", bad)
+    return tuple(names)
+
+
+# Inline non-verbal sounds the brain may put in its spoken words (VoxCPM2
+# style tags). Empty = off. Only meaningful while VOICE_AFFECT is on.
+TAGS = _parse_tags(os.environ.get("VOICE_AFFECT_TAGS"))
+
 _MARKER_RE = re.compile(r"\[\s*affect\s*:\s*([^\]\n]{1,200})\]", re.IGNORECASE)
 # Same as _MARKER_RE, but with a fallback alternative that matches a bare,
 # unclosed opener -- tried only once the first (complete-marker) alternative
@@ -101,14 +144,47 @@ _CONTROL_WS_RE = re.compile(r"[\x00-\x1f\x7f\s]+")
 _HOLD_BOUND = 200
 
 
+def _tags_paragraph(tags: tuple[str, ...]) -> str:
+    listed = ", ".join("[" + t + "]" for t in tags)
+    return (
+        "You may put AT MOST ONE of these sounds in a reply, inline in the "
+        "spoken words, written exactly as shown with the square brackets: "
+        + listed
+        + ". Use one only where a person would really make that sound (a "
+        "laugh at something funny, a sigh at bad news, a breath before "
+        "something tense), and never otherwise. Never laugh at your own "
+        "joke or your own line; a laugh answers something the user said."
+    )
+
+
 def rule_text(state: str = STATE) -> str:
     """Return the system-prompt rule text for ``state`` ("on"/"words"), or
-    ``""`` when disabled."""
+    ``""`` when disabled. ``CUE`` and ``TAGS`` are read at call time."""
+    if state not in ("on", "words"):
+        return ""
+    rule = AFFECT_RULE
+    if CUE == "full":
+        rule = rule.replace("Under fifteen words", "Under twenty-five words") + AFFECT_FULL_CUE_RULE
     if state == "words":
-        return AFFECT_RULE + "\n\n" + AFFECT_WORDS_RULE
-    if state == "on":
-        return AFFECT_RULE
-    return ""
+        rule = rule + "\n\n" + AFFECT_WORDS_RULE
+    if TAGS:
+        rule = rule + "\n\n" + _tags_paragraph(TAGS)
+    return rule
+
+
+def strip_tags(text: str, allowed: tuple[str, ...] | None = None) -> str:
+    """Remove ``[tag]`` for each name in ``allowed`` (default: the active
+    :data:`TAGS`), case-sensitive and exact. Brackets not on the list are left
+    alone. Returns ``text`` untouched when nothing was removed; otherwise
+    whitespace is collapsed and the result stripped."""
+    names = TAGS if allowed is None else allowed
+    if not names or "[" not in text:
+        return text
+    pattern = re.compile(r"\[(?:" + "|".join(re.escape(n) for n in names) + r")\]")
+    stripped, n = pattern.subn(" ", text)
+    if not n:
+        return text
+    return re.sub(r"\s+", " ", stripped).strip()
 
 
 def sanitize_affect(raw: str) -> str | None:

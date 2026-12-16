@@ -48,11 +48,26 @@ the CUDA path installs the same pinned packages but was not run on an NVIDIA mac
 
 ## Run
 
+`run.sh` runs in the foreground (it `exec`s the server), so use two terminals.
+
+Terminal A: start the sidecar, choosing **one** of these:
+
 ```bash
 TYGER_HOME=~/patchbay-tyger services/tyger/run.sh            # 127.0.0.1:8797, 4 conversations at once
+# or
 services/tyger/run.sh --port 8797 --slots 2 --idle-exit-s 300
-curl -s http://127.0.0.1:8797/health
 ```
+
+Terminal B: check it, then start the Patchbay pipeline with the sidecar's address in its environment:
+
+```bash
+curl -s http://127.0.0.1:8797/health
+export VOICE_TYGER_URL=http://127.0.0.1:8797      # the pipeline reads this at start; unset = no full duplex
+# ...then launch the pipeline exactly as in SETUP.md step 4
+```
+
+Open the cockpit's settings: with the sidecar reachable, the wake-word toggle becomes
+**Full duplex conversation**; switch it on and check that the duplex state shows live.
 
 Startup loads the weights, then runs the encoder once over every window length and batch size (so the first
 conversation does not meet a cold GPU kernel; without this the first 25 steps of a conversation take 0.6-1.2 s), then

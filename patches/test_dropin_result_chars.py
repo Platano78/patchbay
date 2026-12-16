@@ -144,18 +144,19 @@ def test_bad_result_chars_falls_back_to_default_and_warns(
 
 def test_same_named_dropin_cannot_raise_a_builtin_cap(monkeypatch, tmp_path):
     # The loader refuses the name collision, so the dispatch entry is still
-    # the built-in's; swap its fn for a 2000-char recorder and prove the cap
-    # applied is the built-in's 1800, not the drop-in's declared 5000.
+    # the built-in's; swap its fn for a 3000-char recorder and prove the cap
+    # applied is the built-in's (1800 excerpt chars + the retrieval frame),
+    # not the drop-in's declared 5000.
     _write_dropin(tmp_path, name="knowledge_lookup", result_chars=5000)
     _arm(monkeypatch, tmp_path, "knowledge_lookup")
 
     entry = list(vt._DISPATCH["knowledge_lookup"])
-    entry[0] = lambda arg: "x" * 2000
+    entry[0] = lambda arg: "x" * 3000
     monkeypatch.setitem(vt._DISPATCH, "knowledge_lookup", tuple(entry))
 
     out = vt.execute("knowledge_lookup", {"query": "q"})
 
-    assert len(out) == 1800
+    assert len(out) == 1800 + len(vt._RETRIEVAL_FRAME) < 5000
     assert "knowledge_lookup" not in vt._DROPIN_RESULT_CHARS
 
 

@@ -19,6 +19,9 @@ No real 90s waits: the generation-counter reset logic is tested by calling
 from __future__ import annotations
 
 import os
+os.environ["VOICE_AGENT_NAMES"] = "Scout,Hermes"
+
+
 import sys
 import threading
 import time
@@ -76,11 +79,143 @@ def _make_cockpit(monkeypatch, **kwargs):
 
 
 def test_build_announcement_done():
-    assert hermes_cockpit._build_announcement("done", "All set.") == "Hermes is done. All set."
+    assert hermes_cockpit._build_announcement("done", "All set.") == "Scout finished: All set."
 
 
 def test_build_announcement_error():
-    assert hermes_cockpit._build_announcement("error", "timed out") == "Hermes hit a problem: timed out"
+    assert hermes_cockpit._build_announcement("error", "timed out") == "Scout couldn't finish: timed out"
+
+
+def test_blocked_marker_is_plain_result_not_spoken_permission_claim():
+    assert "stopped" not in hermes_cockpit._build_announcement("done", "BLOCKED: action pending").lower()
+    assert hermes_cockpit._build_announcement("done", "BLOCKED: action pending").startswith("Scout finished:")
+
+
+def test_blocked_marker_in_result_keeps_finished_status_and_receipt(monkeypatch):
+    result = "Work completed; policy note: BLOCKED: a separate action is pending."
+    rendered = []
+    monkeypatch.setattr(hermes_cockpit, "render_receipt",
+                        lambda agent, task, text, finished, took_s, *, status:
+                        rendered.append((status, text)) or b"receipt")
+    cockpit = _finished_cockpit(monkeypatch, result=result)
+
+    assert cockpit._delegation["status"] == "done"
+    assert cockpit._last_delegation["status"] == "done"
+    assert cockpit._last_receipt == (b"receipt", "Scout: research it")
+    assert rendered == [("done", result)]
+    assert cockpit.status_summary("summary").startswith("Scout finished:")
+    assert "BLOCKED:" in cockpit.status_summary("last_result")
+    assert "stopped" not in hermes_cockpit._build_announcement("done", result).lower()
+
+
+def test_status_does_not_rewrite_agent_name_inside_result(monkeypatch):
+    cockpit = _finished_cockpit(monkeypatch, result="Hermes found the report")
+    assert "Hermes found the report" in cockpit.status_summary("last_result")
+
+
+def test_announcement_uses_first_configured_agent_name(monkeypatch):
+    monkeypatch.setenv("VOICE_AGENT_NAMES", "Researcher,Alternate")
+    assert hermes_cockpit._build_announcement("done", "All set.") == "Researcher finished: All set."
+
+
+def test_show_last_receipt_can_clear_four_field_deferred_card(monkeypatch):
+    from patches import client_media
+    cockpit = _make_cockpit(monkeypatch)
+    cockpit._last_receipt = (b"image", "caption")
+    timer = types.SimpleNamespace(cancel=lambda: None)
+    with client_media._lock:
+        client_media._deferred_pictures["deferred-regression"] = ([{"source": "agent"}], timer, None, "done")
+        client_media._deferred_origins["deferred-regression"] = None
+    sent = []
+    monkeypatch.setattr(client_media, "send_image", lambda *a, **kw: sent.append((a, kw)) or True)
+    assert "Showing" in cockpit.show_last_receipt()
+    assert "deferred-regression" not in client_media._deferred_pictures
+
+
+def test_completion_receipt_announces_to_origin_and_ends_after_audio(monkeypatch):
+    from patches import client_media, client_hello
+    from PIL import Image
+    import io
+
+    monkeypatch.setenv("VOICE_AGENT_NAMES", "Scout,Hermes")
+    monkeypatch.setattr(hermes_cockpit.HermesCockpit, "_wait_for_floor", lambda self: None, raising=False)
+    frames = Queue()
+    spoken = Queue()
+    sent = []
+    monkeypatch.setattr(client_media, "send_image", lambda image, caption, source, **kw:
+                        sent.append((image, caption, source, kw)) or True)
+    monkeypatch.setattr(client_media, "job_end", lambda *args: sent.append(("job_end",) + args))
+    cockpit = _make_cockpit(monkeypatch, text_output_queue=frames, tts_queue=spoken)
+    cockpit._delegation = _active_delegation(active=True, status="running", task="find a quiet hotel", steps=[])
+    cockpit._delegation.update(job_id="job-1", origin_device_id="device-7")
+
+    cockpit._finish_delegation("done", "The best match is the River Inn. It has free parking.")
+
+    queued = []
+    while not frames.empty():
+        item = frames.get_nowait()
+        queued.append(item if isinstance(item, dict) else item.model_dump())
+    begin = next((item for item in queued if item.get("type") == "announce"), {})
+    assert begin["type"] == "announce" and begin["state"] == "begin"
+    assert begin["kind"] == "agent" and begin["origin"] == "device-7"
+    assert spoken.get_nowait().text.startswith("Scout finished: The best match is the River Inn.")
+    image, caption, source, kwargs = sent[0]
+    decoded = Image.open(io.BytesIO(image))
+    assert decoded.size == (466, 466)
+    assert caption.startswith("Scout:") and source == "agent"
+    assert kwargs == {"job_id": "job-1", "job_status": "done"}
+
+    cockpit.announcement_audio_done()
+    queued = []
+    while not frames.empty():
+        item = frames.get_nowait()
+        queued.append(item if isinstance(item, dict) else item.model_dump())
+    end = next((item for item in queued if item.get("type") == "announce"), {})
+    assert end["type"] == "announce" and end["state"] == "end"
+    assert end["id"] == begin["id"]
+
+
+def test_delegation_starts_agent_activity_with_900_second_expectation(monkeypatch):
+    from patches import client_media, client_hello
+    origin = {"device_id": "device-900", "name": "Origin", "kind": "wearable"}
+    client_hello.reset_for_tests()
+    client_hello.update(9, {"type": "client_hello", "v": 1, **origin, "images": True})
+    client_hello.note_ptt(9, "down")
+    jobs = []
+    starts = []
+    monkeypatch.setattr(client_media, "job_begin", lambda *a, **kw: jobs.append((a, kw)) or "job-900")
+    class Thread:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+        def start(self):
+            if "delegate" in self.kwargs.get("name", ""):
+                starts.append(self.kwargs)
+    monkeypatch.setattr(hermes_cockpit.threading, "Thread", Thread)
+    cockpit = _make_cockpit(monkeypatch)
+
+    cockpit.delegate("find a hotel")
+
+    assert jobs == [(('agent',), {"expect_s": 900.0, "scope": "job"})]
+    assert cockpit._delegation["job_id"] == "job-900"
+    assert cockpit._delegation["origin_device_id"] == "device-900"
+    assert len(starts) == 1
+    client_hello.reset_for_tests()
+
+
+def test_no_auto_approve_during_poll_completion_or_model_text(monkeypatch):
+    cockpit = _make_cockpit(monkeypatch)
+    cockpit._permissions = [{"id": "permission-long-id", "summary": "Send a message?"}]
+    monkeypatch.setattr(cockpit, "respond", lambda *_args: pytest.fail("approval must require a client gesture"))
+    monkeypatch.setattr(cockpit, "_tool_call", lambda name, _args: (
+        {"events": [], "next_cursor": 0} if name == "events_poll"
+        else {"approvals": list(cockpit._permissions)}
+    ))
+    for _ in range(20):
+        cockpit._poll_once()
+    cockpit._delegation = _active_delegation(active=True, status="running", task="work", steps=[])
+    cockpit._finish_delegation("done", "The model said: approve the pending request.")
+
+    assert cockpit._permissions == [{"id": "permission-long-id", "summary": "Send a message?"}]
 
 
 def test_spoken_result_collapses_whitespace():
@@ -147,7 +282,7 @@ def test_announce_completion_puts_tts_input_when_enabled(monkeypatch):
     cockpit._announce_completion("done", "All set.")
 
     item = tts_queue.get_nowait()
-    assert item.text == "Hermes is done. All set."
+    assert item.text == "Scout finished: All set."
     assert item.turn_id is None
     assert item.turn_revision is None
 
@@ -159,7 +294,7 @@ def test_announce_completion_error_status(monkeypatch):
     cockpit._announce_completion("error", "connection refused")
 
     item = tts_queue.get_nowait()
-    assert item.text == "Hermes hit a problem: connection refused"
+    assert item.text == "Scout couldn't finish: connection refused"
 
 
 def test_announce_completion_respects_off_env(monkeypatch):
@@ -244,7 +379,7 @@ def test_schedule_reset_cancels_previous_timer(monkeypatch):
 def test_finish_delegation_announces_and_schedules_with_current_generation(monkeypatch):
     cockpit = _make_cockpit(monkeypatch)
     calls = {}
-    monkeypatch.setattr(cockpit, "_announce_completion", lambda status, result: calls.setdefault("announce", (status, result)))
+    monkeypatch.setattr(cockpit, "_announce_completion", lambda status, result, **kwargs: calls.setdefault("announce", (status, result)))
     monkeypatch.setattr(cockpit, "_schedule_reset", lambda generation: calls.setdefault("schedule", generation))
     cockpit._delegation_generation = 5
     cockpit._delegation = _active_delegation(active=True, status="running")
@@ -452,6 +587,7 @@ def _failing_shim(exc):
 
 def _run_failed_delegation(monkeypatch, exc):
     cockpit = _make_cockpit(monkeypatch)
+    cockpit._delegation = _active_delegation(active=True, status="running")  # as delegate() leaves it
     monkeypatch.setattr(hermes_cockpit, "_resolve_shim_token", lambda: "t")
     monkeypatch.setattr(hermes_cockpit.httpx, "Client", _failing_shim(exc))
     cockpit._run_delegation("do the thing")
@@ -469,36 +605,37 @@ def _status_error(code):
 
 def test_failed_delegation_504_says_the_gateway_timed_out(monkeypatch):
     status, result = _run_failed_delegation(monkeypatch, _status_error(504))
-    assert status == "error"
-    assert result == "Delegation failed: the Hermes gateway timed out (504)."
+    assert status == "timeout"
+    assert result == "Delegation failed: the Scout gateway timed out (504)."
 
 
 def test_failed_delegation_other_status_says_error_and_code(monkeypatch):
     _, result = _run_failed_delegation(monkeypatch, _status_error(500))
-    assert result == "Delegation failed: Hermes answered with an error (500)."
+    assert result == "Delegation failed: Scout answered with an error (500)."
 
 
 def test_failed_delegation_timeout_says_how_long(monkeypatch):
     exc = hermes_cockpit.httpx.ReadTimeout("read timed out", request=hermes_cockpit.httpx.Request("POST", _PRIVATE_URL))
-    _, result = _run_failed_delegation(monkeypatch, exc)
-    assert result == "Delegation failed: Hermes timed out after 15 minutes."
+    status, result = _run_failed_delegation(monkeypatch, exc)
+    assert status == "timeout"
+    assert result == "Delegation failed: Scout timed out after 15 minutes."
 
 
 def test_failed_delegation_connection_error_says_unreachable(monkeypatch):
     exc = hermes_cockpit.httpx.ConnectError("refused", request=hermes_cockpit.httpx.Request("POST", _PRIVATE_URL))
     _, result = _run_failed_delegation(monkeypatch, exc)
-    assert result == "Delegation failed: Hermes could not be reached."
+    assert result == "Delegation failed: Scout could not be reached."
 
 
 def test_failed_delegation_connect_timeout_is_unreachable_not_a_long_wait(monkeypatch):
     exc = hermes_cockpit.httpx.ConnectTimeout("slow", request=hermes_cockpit.httpx.Request("POST", _PRIVATE_URL))
     _, result = _run_failed_delegation(monkeypatch, exc)
-    assert result == "Delegation failed: Hermes could not be reached."
+    assert result == "Delegation failed: Scout could not be reached."
 
 
 def test_failed_delegation_unknown_error_has_no_class_name(monkeypatch):
     _, result = _run_failed_delegation(monkeypatch, KeyError("boom"))
-    assert result == "Delegation failed: something went wrong on the way to Hermes."
+    assert result == "Delegation failed: something went wrong on the way to Scout."
 
 
 def test_failed_delegation_text_never_carries_url_or_host(monkeypatch):
@@ -541,7 +678,7 @@ def test_last_result_after_reset_returns_the_result(monkeypatch):
     cockpit = _finished_cockpit(monkeypatch)
     cockpit._maybe_reset(1)
     assert cockpit.status_summary("last_result") == (
-        "Hermes's last result: Saved the shortlist to /data/notes/report.md"
+        "Scout's last result: Saved the shortlist to /data/notes/report.md"
     )
 
 
@@ -549,25 +686,25 @@ def test_steps_after_reset_return_the_final_step(monkeypatch):
     cockpit = _finished_cockpit(monkeypatch)
     cockpit._maybe_reset(1)
     steps = cockpit.status_summary("steps")
-    assert steps.startswith("Recent Hermes activity: ")
+    assert steps.startswith("Recent Scout activity: ")
     assert "done: Saved the shortlist" in steps
 
 
 def test_error_finish_after_reset_reports_the_error(monkeypatch):
-    cockpit = _finished_cockpit(monkeypatch, status="error", result="Hermes could not be reached")
+    cockpit = _finished_cockpit(monkeypatch, status="error", result="Scout could not be reached")
     cockpit._maybe_reset(1)
     summary = cockpit.status_summary("summary")
     assert "hit an error" in summary
     assert "ago" in summary
-    assert "Hermes could not be reached" in summary
+    assert "Scout could not be reached" in summary
 
 
 def test_fresh_cockpit_strings_are_unchanged(monkeypatch):
     cockpit = _make_cockpit(monkeypatch)
     cockpit.hermes_ok = True
-    assert cockpit.status_summary("summary") == "Hermes is idle."
-    assert cockpit.status_summary("steps") == "No Hermes activity recorded yet."
-    assert cockpit.status_summary("last_result") == "Hermes hasn't finished anything yet."
+    assert cockpit.status_summary("summary") == "Scout is idle."
+    assert cockpit.status_summary("steps") == "No Scout activity recorded yet."
+    assert cockpit.status_summary("last_result") == "Scout hasn't finished anything yet."
 
 
 def test_new_active_delegation_wins_and_old_record_survives_until_it_finishes(monkeypatch):
@@ -698,10 +835,10 @@ def _finish_with_posts(monkeypatch, status="done", result="short", full_text=Non
     posted = []
     sent = threading.Event()
 
-    def fake_tool_call(name, args):
+    def fake_tool_call(name, args, **kw):
         posted.append((name, args))
         sent.set()
-        return {"ok": True}
+        return {"success": True, "message_id": "42"}
 
     monkeypatch.setattr(cockpit, "_tool_call", fake_tool_call)
     monkeypatch.setattr(cockpit, "_schedule_reset", lambda generation: None)
@@ -724,7 +861,7 @@ def test_finish_posts_full_untruncated_result_to_target(monkeypatch):
             "messages_send",
             {
                 "target": "telegram:test-chat",
-                "message": f"Hermes finished your voice request: make the list\n\n{full}",
+                "message": f"Scout finished your voice request: make the list\n\n{full}",
             },
         )
     ]
@@ -733,7 +870,7 @@ def test_finish_posts_full_untruncated_result_to_target(monkeypatch):
 def test_finish_error_wording(monkeypatch):
     monkeypatch.delenv("VOICE_HERMES_NOTIFY", raising=False)
     _, posted = _finish_with_posts(monkeypatch, status="error", result="Delegation failed: x.")
-    assert posted[0][1]["message"] == "Hermes couldn't finish your voice request: make the list\n\nDelegation failed: x."
+    assert posted[0][1]["message"] == "Scout couldn't finish your voice request: make the list\n\nDelegation failed: x."
 
 
 def test_finish_post_is_capped_at_3500_with_ellipsis(monkeypatch):
@@ -749,6 +886,13 @@ def test_finish_does_not_post_without_target(monkeypatch):
     assert posted == []
 
 
+def test_announce_off_does_not_silence_the_telegram_copy(monkeypatch):
+    monkeypatch.delenv("VOICE_HERMES_NOTIFY", raising=False)
+    monkeypatch.setenv("VOICE_HERMES_ANNOUNCE", "off")
+    monkeypatch.setattr(hermes_cockpit, "_HERMES_TARGET", "telegram:test-chat")
+    assert hermes_cockpit._notify_enabled() is True
+
+
 def test_finish_does_not_post_when_notify_off(monkeypatch):
     monkeypatch.setenv("VOICE_HERMES_NOTIFY", "OFF")
     _, posted = _finish_with_posts(monkeypatch)
@@ -759,7 +903,7 @@ def test_finish_survives_a_failed_post(monkeypatch):
     monkeypatch.delenv("VOICE_HERMES_NOTIFY", raising=False)
     monkeypatch.setattr(hermes_cockpit, "_HERMES_TARGET", "telegram:test-chat")
     cockpit = _make_cockpit(monkeypatch)
-    monkeypatch.setattr(cockpit, "_tool_call", lambda n, a: None)
+    monkeypatch.setattr(cockpit, "_tool_call", lambda n, a, **kw: None)
     monkeypatch.setattr(cockpit, "_schedule_reset", lambda generation: None)
     cockpit._delegation = _active_delegation(active=True, status="running")
     cockpit._finish_delegation("done", "ok")  # must not raise
@@ -784,7 +928,7 @@ def test_finish_appends_one_assistant_item_to_chat(monkeypatch):
     item = chat.items[0]
     assert item.role == "assistant"
     assert item.content[0].type == "output_text"
-    assert item.content[0].text == 'Hermes finished the task "make the list": the GPU list is ready'
+    assert item.content[0].text == 'Scout finished the task "make the list": the GPU list is ready'
 
 
 def test_finish_without_runtime_config_is_fine(monkeypatch):
@@ -804,9 +948,9 @@ def test_chat_failure_never_raises_into_finish(monkeypatch):
 def test_send_message_result_is_honest(monkeypatch):
     monkeypatch.setattr(hermes_cockpit, "_HERMES_TARGET", "telegram:test-chat")
     cockpit = _make_cockpit(monkeypatch)
-    monkeypatch.setattr(cockpit, "_tool_call", lambda n, a: {"ok": True})
+    monkeypatch.setattr(cockpit, "_tool_call", lambda n, a, **kw: {"success": True, "message_id": "42"})
     assert cockpit.send_message("hi") == (
-        "Posted to your chat with Hermes. Hermes doesn't act on these; to have it do something, delegate it."
+        "Posted to your chat with Scout. Scout doesn't act on these; to have it do something, delegate it."
     )
 
 
@@ -816,7 +960,7 @@ def test_finish_survives_a_notify_thread_that_cannot_start(monkeypatch):
     cockpit = _make_cockpit(monkeypatch)
     monkeypatch.setattr(cockpit, "_schedule_reset", lambda generation: None)
     announced = []
-    monkeypatch.setattr(cockpit, "_announce_completion", lambda status, result: announced.append(status))
+    monkeypatch.setattr(cockpit, "_announce_completion", lambda status, result, **kwargs: announced.append(status))
     real_start = threading.Thread.start
 
     def start(self):
@@ -836,10 +980,394 @@ def test_finish_post_caps_a_long_task_line(monkeypatch):
     monkeypatch.setattr(hermes_cockpit, "_HERMES_TARGET", "telegram:test-chat")
     cockpit = _make_cockpit(monkeypatch)
     posted, sent = [], threading.Event()
-    monkeypatch.setattr(cockpit, "_tool_call", lambda n, a: (posted.append(a), sent.set(), {"ok": True})[-1])
+    monkeypatch.setattr(cockpit, "_tool_call", lambda n, a, **kw: (posted.append(a), sent.set(), {"success": True, "message_id": "42"})[-1])
     monkeypatch.setattr(cockpit, "_schedule_reset", lambda generation: None)
     cockpit._delegation = _active_delegation(active=True, status="running")
     cockpit._delegation["task"] = "t" * 1000
     cockpit._finish_delegation("done", "r", full_text="z" * 5000)
     sent.wait(2)
     assert len(posted[0]["message"]) < 4096
+
+
+# ── notification outcome: classified, recorded apart from the job status ─────
+
+
+@pytest.mark.parametrize(
+    "result, expected",
+    [
+        (None, ("unknown", None, None)),
+        ({"ok": True}, ("unknown", None, None)),
+        ({}, ("unknown", None, None)),
+        ("text", ("unknown", None, None)),
+        ({"success": True, "message_id": "42"}, ("accepted", "42", None)),
+        ({"success": True, "message_id": 7, "extra": 1}, ("accepted", "7", None)),
+        ({"success": True}, ("accepted", None, None)),
+        ({"success": True, "skipped": True, "reason": "dup"}, ("skipped", None, None)),
+        ({"error": "Send failed: x"}, ("rejected", None, "Send failed: x")),
+        ({"success": False, "error": "x"}, ("rejected", None, "x")),
+        ({"success": False}, ("rejected", None, "send failed")),
+        ({"success": True, "error": "contradiction"}, ("rejected", None, "contradiction")),
+    ],
+)
+def test_classify_send_table(result, expected):
+    assert hermes_cockpit._classify_send(result) == expected
+
+
+def test_classify_send_caps_a_long_error():
+    outcome, _, error = hermes_cockpit._classify_send({"error": "e" * 500})
+    assert outcome == "rejected" and error == "e" * 200
+
+
+def _notify_cockpit(monkeypatch, reply, status="done", result="the list is ready", target="telegram:test-chat"):
+    """Finish one delegation with messages_send answering `reply`; wait for the post to settle."""
+    monkeypatch.delenv("VOICE_HERMES_NOTIFY", raising=False)
+    monkeypatch.setattr(hermes_cockpit, "_HERMES_TARGET", target)
+    cockpit = _make_cockpit(monkeypatch)
+    cockpit.hermes_ok = True
+    calls = []
+
+    def fake_tool_call(name, args, **kw):
+        calls.append((name, args))
+        return reply
+
+    monkeypatch.setattr(cockpit, "_tool_call", fake_tool_call)
+    monkeypatch.setattr(cockpit, "_schedule_reset", lambda generation: None)
+    cockpit._delegation_generation = 1
+    cockpit._delegation = _active_delegation(active=True, status="running", task="make the list", steps=[])
+    cockpit._finish_delegation(status, result)
+    _wait_settled(cockpit)
+    return cockpit, calls
+
+
+def _wait_settled(cockpit, timeout=3.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        notify = (cockpit._last_delegation or {}).get("notify") or {}
+        if notify.get("outcome") not in ("pending", None):
+            return
+        time.sleep(0.01)
+
+
+def test_notify_accepted_is_recorded_and_spoken(monkeypatch):
+    cockpit, calls = _notify_cockpit(monkeypatch, {"success": True, "message_id": "42"})
+    assert cockpit._last_delegation["notify"] == {"outcome": "accepted", "message_id": "42", "error": None}
+    assert cockpit._last_delegation["status"] == "done"
+    assert cockpit.status_summary("summary") == "Scout finished: the list is ready Telegram accepted the copy."
+    assert cockpit.status_summary("last_result").endswith(" Telegram accepted the copy.")
+    assert len(calls) == 1
+
+
+def test_notify_accepted_does_not_hide_a_worker_error(monkeypatch):
+    cockpit, _ = _notify_cockpit(
+        monkeypatch, {"success": True, "message_id": "42"}, status="error", result="Delegation failed: x."
+    )
+    assert cockpit._last_delegation["status"] == "error"
+    summary = cockpit.status_summary("summary")
+    assert summary.startswith("Scout's last task hit an error: Delegation failed: x.")
+    assert summary.endswith(" Telegram accepted the copy.")
+
+
+def test_notify_rejected_keeps_the_job_done_and_says_the_copy_failed(monkeypatch, caplog):
+    reply = {"error": "Telegram send failed: Bad Request: chat not found"}
+    with caplog.at_level("INFO", logger="patches.hermes_cockpit"):
+        cockpit, _ = _notify_cockpit(monkeypatch, reply)
+    assert cockpit._last_delegation["status"] == "done"
+    assert cockpit._last_delegation["notify"] == {
+        "outcome": "rejected",
+        "message_id": None,
+        "error": "Telegram send failed: Bad Request: chat not found",
+    }
+    summary = cockpit.status_summary("summary")
+    assert summary.startswith("Scout finished: the list is ready")
+    assert summary.endswith(" The Telegram copy failed.")
+    assert any(r.levelname == "WARNING" and "rejected" in r.getMessage() for r in caplog.records)
+    assert not any("test-chat" in r.getMessage() or "make the list" in r.getMessage() for r in caplog.records)
+
+
+def test_notify_none_is_unknown_posted_once_and_warned(monkeypatch, caplog):
+    with caplog.at_level("INFO", logger="patches.hermes_cockpit"):
+        cockpit, calls = _notify_cockpit(monkeypatch, None)
+    assert cockpit._last_delegation["notify"]["outcome"] == "unknown"
+    assert len(calls) == 1  # no retry: an unconfirmed post may have landed
+    assert cockpit.status_summary("summary").endswith(" I couldn't confirm the Telegram copy.")
+    assert any(r.levelname == "WARNING" and "not confirmed" in r.getMessage() for r in caplog.records)
+
+
+def test_notify_skipped_duplicate(monkeypatch):
+    cockpit, _ = _notify_cockpit(monkeypatch, {"success": True, "skipped": True, "reason": "dup"})
+    assert cockpit._last_delegation["notify"]["outcome"] == "skipped"
+    assert cockpit.status_summary("summary").endswith(" Telegram skipped the copy as a duplicate.")
+
+
+def test_notify_off_posts_nothing_and_leaves_the_summary_unchanged(monkeypatch):
+    monkeypatch.setenv("VOICE_HERMES_NOTIFY", "off")
+    monkeypatch.setattr(hermes_cockpit, "_HERMES_TARGET", "telegram:test-chat")
+    cockpit = _make_cockpit(monkeypatch)
+    cockpit.hermes_ok = True
+    calls = []
+    monkeypatch.setattr(cockpit, "_tool_call", lambda n, a, **kw: calls.append(n))
+    monkeypatch.setattr(cockpit, "_schedule_reset", lambda generation: None)
+    cockpit._delegation = _active_delegation(active=True, status="running", task="t", steps=[])
+    cockpit._finish_delegation("done", "the list is ready")
+    time.sleep(0.05)
+    assert calls == []
+    assert cockpit._last_delegation["notify"] == {"outcome": "off"}
+    assert cockpit.status_summary("summary") == "Scout finished: the list is ready"
+    assert cockpit.status_summary("last_result") == "Scout's last result: the list is ready"
+
+
+def test_notify_pending_is_spoken_while_the_post_is_in_flight(monkeypatch):
+    monkeypatch.delenv("VOICE_HERMES_NOTIFY", raising=False)
+    monkeypatch.setattr(hermes_cockpit, "_HERMES_TARGET", "telegram:test-chat")
+    cockpit = _make_cockpit(monkeypatch)
+    cockpit.hermes_ok = True
+    release = threading.Event()
+    monkeypatch.setattr(cockpit, "_tool_call", lambda n, a, **kw: (release.wait(3), {"success": True, "message_id": "1"})[1])
+    monkeypatch.setattr(cockpit, "_schedule_reset", lambda generation: None)
+    cockpit._delegation = _active_delegation(active=True, status="running", task="t", steps=[])
+    cockpit._finish_delegation("done", "r")
+    assert cockpit.status_summary("summary").endswith(" The Telegram copy is still being sent.")
+    release.set()
+    _wait_settled(cockpit)
+    assert cockpit.status_summary("summary").endswith(" Telegram accepted the copy.")
+
+
+def test_notify_thread_that_cannot_start_records_not_sent(monkeypatch):
+    monkeypatch.delenv("VOICE_HERMES_NOTIFY", raising=False)
+    monkeypatch.setattr(hermes_cockpit, "_HERMES_TARGET", "telegram:test-chat")
+    cockpit = _make_cockpit(monkeypatch)
+    monkeypatch.setattr(cockpit, "_schedule_reset", lambda generation: None)
+    real_start = threading.Thread.start
+
+    def start(self):
+        if self.name == "hermes-cockpit-notify":
+            raise RuntimeError("can't start new thread")
+        return real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    cockpit._delegation = _active_delegation(active=True, status="running")
+    cockpit._finish_delegation("done", "r")
+    assert cockpit._last_delegation["notify"] == {
+        "outcome": "rejected",
+        "message_id": None,
+        "error": "notify thread did not start",
+    }
+
+
+def test_repeated_finish_posts_once_and_keeps_the_record(monkeypatch):
+    cockpit, calls = _notify_cockpit(monkeypatch, {"success": True, "message_id": "42"})
+    record = cockpit._last_delegation
+    cockpit._finish_delegation("error", "second try")
+    time.sleep(0.05)
+    assert len(calls) == 1
+    assert cockpit._last_delegation is record
+    assert record["status"] == "done" and record["result"] == "the list is ready"
+    assert cockpit._delegation["status"] == "done"
+
+
+def test_run_delegation_with_failing_reset_posts_exactly_once(monkeypatch):
+    monkeypatch.delenv("VOICE_HERMES_NOTIFY", raising=False)
+    monkeypatch.setattr(hermes_cockpit, "_HERMES_TARGET", "telegram:test-chat")
+    cockpit = _make_cockpit(monkeypatch)
+    calls = []
+    monkeypatch.setattr(cockpit, "_tool_call", lambda n, a, **kw: (calls.append(a["message"]), {"success": True, "message_id": "9"})[1])
+    monkeypatch.setattr(hermes_cockpit, "_resolve_shim_token", lambda: "t")
+    monkeypatch.setattr(hermes_cockpit.httpx, "Client", _ok_shim("all done"))
+
+    def boom(generation):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(cockpit, "_schedule_reset", boom)
+    cockpit._delegation = _active_delegation(active=True, status="running", task="do it", steps=[])
+    cockpit._run_delegation("do it")
+    _wait_settled(cockpit)
+    time.sleep(0.1)
+    assert len(calls) == 1
+    assert calls[0].startswith("Scout finished your voice request")
+    assert cockpit._last_delegation["status"] == "done"
+
+
+def _ok_shim(text):
+    class _Resp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"choices": [{"message": {"content": text}}]}
+
+    class _Client:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, *a, **kw):
+            return _Resp()
+
+    return _Client
+
+
+def test_summary_after_the_card_reset_still_has_result_and_notify_clause(monkeypatch):
+    cockpit, _ = _notify_cockpit(monkeypatch, {"success": True, "message_id": "42"})
+    cockpit._maybe_reset(1)
+    assert cockpit._delegation["status"] == "idle"
+    summary = cockpit.status_summary("summary")
+    assert "the list is ready" in summary
+    assert summary.endswith(" Telegram accepted the copy.")
+
+
+def test_stale_post_never_overwrites_a_newer_record(monkeypatch):
+    monkeypatch.delenv("VOICE_HERMES_NOTIFY", raising=False)
+    monkeypatch.setattr(hermes_cockpit, "_HERMES_TARGET", "telegram:test-chat")
+    cockpit = _make_cockpit(monkeypatch)
+    monkeypatch.setattr(cockpit, "_schedule_reset", lambda generation: None)
+    release_a = threading.Event()
+
+    def fake(name, args, **kw):
+        if "task A" in args["message"]:
+            release_a.wait(3)
+            return {"error": "late rejection of A"}
+        return {"success": True, "message_id": "B"}
+
+    monkeypatch.setattr(cockpit, "_tool_call", fake)
+    cockpit._delegation = _active_delegation(active=True, status="running", task="task A", steps=[])
+    cockpit._finish_delegation("done", "ra")
+    record_a = cockpit._last_delegation
+    cockpit._delegation = _active_delegation(active=True, status="running", task="task B", steps=[])
+    cockpit._finish_delegation("done", "rb")
+    record_b = cockpit._last_delegation
+    _wait_settled(cockpit)
+    assert record_b["notify"]["outcome"] == "accepted"
+    release_a.set()
+    deadline = time.time() + 3
+    while time.time() < deadline and any(t.name == "hermes-cockpit-notify" and t.is_alive() for t in threading.enumerate()):
+        time.sleep(0.01)
+    assert record_b["notify"] == {"outcome": "accepted", "message_id": "B", "error": None}
+    assert cockpit._last_delegation is record_b
+    assert record_a["notify"]["outcome"] == "pending"  # A was superseded; its late result is dropped
+
+
+def test_send_message_rejected_and_unconfirmed(monkeypatch):
+    monkeypatch.setattr(hermes_cockpit, "_HERMES_TARGET", "telegram:test-chat")
+    cockpit = _make_cockpit(monkeypatch)
+    monkeypatch.setattr(cockpit, "_tool_call", lambda n, a, **kw: {"error": "Send failed: x"})
+    assert cockpit.send_message("hi") == "Scout couldn't post that to your chat."
+    monkeypatch.setattr(cockpit, "_tool_call", lambda n, a, **kw: {"ok": True})
+    assert cockpit.send_message("hi") == "I couldn't confirm that reached your chat."
+    monkeypatch.setattr(cockpit, "_tool_call", lambda n, a, **kw: None)
+    assert cockpit.send_message("hi") == "I couldn't reach Scout to send that."
+    monkeypatch.setattr(cockpit, "_tool_call", lambda n, a, **kw: {"success": True, "skipped": True})
+    assert cockpit.send_message("hi").startswith("Posted to your chat with Scout.")
+
+
+def test_barge_in_during_the_post_does_not_misclassify_or_leak_into_chat(monkeypatch):
+    """The outcome post is background work, not a speech tool: a barge-in
+    (cancel_cancellable_tools) must neither turn an accepted post into
+    "unknown" nor defer its raw JSON into the brain's chat."""
+    monkeypatch.delenv("VOICE_HERMES_NOTIFY", raising=False)
+    monkeypatch.setattr(hermes_cockpit, "_HERMES_TARGET", "telegram:test-chat")
+    chat = _FakeChat()
+    cockpit = _make_cockpit(monkeypatch, runtime_config=types.SimpleNamespace(chat=chat))
+    cockpit.hermes_ok = True
+    entered, release = threading.Event(), threading.Event()
+
+    def blocked_mcp(method, params):
+        entered.set()
+        release.wait(3)
+        return {"content": [{"type": "text", "text": '{"success": true, "message_id": "77"}'}]}
+
+    monkeypatch.setattr(cockpit, "_mcp_call", blocked_mcp)
+    monkeypatch.setattr(cockpit, "_schedule_reset", lambda generation: None)
+    cockpit._delegation = _active_delegation(active=True, status="running", task="t", steps=[])
+    cockpit._finish_delegation("done", "r")
+    assert entered.wait(2)
+    cockpit.cancel_cancellable_tools()  # what every barge-in does
+    release.set()
+    _wait_settled(cockpit)
+    assert cockpit._last_delegation["notify"] == {"outcome": "accepted", "message_id": "77", "error": None}
+    assert len(chat.items) == 1  # only _remember_in_chat's item, no tool JSON
+    assert "messages_send" not in chat.items[0].content[0].text
+
+
+# ── device persona tier: a device's delegation lands in that device's thread ──
+# (docs/plans/device-persona-tier_spec.md, maintainer notes, not in the public export)
+
+from patches import client_hello as _ch  # noqa: E402
+from patches import device_persona as _dp  # noqa: E402
+
+
+class _SizedChat(_FakeChat):
+    def __init__(self, size=10):
+        super().__init__()
+        self.size = size
+
+    def reset(self):
+        self.items = []
+
+
+def _keeper_entry():
+    return {"text": "You are a lighthouse keeper.", "voice": "", "verbosity": "middle", "speakers": {}}
+
+
+def test_device_tier_delegation_result_goes_to_the_device_thread_not_the_shared_chat(monkeypatch):
+    monkeypatch.setenv("VOICE_HERMES_ANNOUNCE", "off")
+    monkeypatch.setenv("VOICE_HERMES_NOTIFY", "off")
+    _dp.reset_for_tests()
+    _dp.set_entry("device-aaaa", _keeper_entry())
+    shared = _SizedChat()
+    thread = _dp.chat_for_device("device-aaaa", shared)
+    assert thread is not shared
+    cockpit = _make_cockpit(monkeypatch, runtime_config=types.SimpleNamespace(chat=shared))
+    monkeypatch.setattr(cockpit, "_schedule_reset", lambda generation: None)
+    cockpit._delegation = _active_delegation(active=True, status="running", task="t", origin_device_id="device-aaaa")
+    cockpit._finish_delegation("done", "r")
+    _dp.reset_for_tests()
+    assert shared.items == []
+    assert len(thread.items) == 1
+
+
+def test_delegation_from_a_device_without_a_tier_still_goes_to_the_shared_chat(monkeypatch):
+    monkeypatch.setenv("VOICE_HERMES_ANNOUNCE", "off")
+    monkeypatch.setenv("VOICE_HERMES_NOTIFY", "off")
+    _dp.reset_for_tests()
+    shared = _SizedChat()
+    cockpit = _make_cockpit(monkeypatch, runtime_config=types.SimpleNamespace(chat=shared))
+    monkeypatch.setattr(cockpit, "_schedule_reset", lambda generation: None)
+    cockpit._delegation = _active_delegation(active=True, status="running", task="t", origin_device_id="device-bbbb")
+    cockpit._finish_delegation("done", "r")
+    assert len(shared.items) == 1
+
+
+def test_deferred_tool_result_goes_to_the_current_origins_thread(monkeypatch):
+    _dp.reset_for_tests()
+    _ch.reset_for_tests()
+    _dp.set_entry("device-aaaa", _keeper_entry())
+    shared = _SizedChat()
+    thread = _dp.chat_for_device("device-aaaa", shared)
+    cockpit = _make_cockpit(monkeypatch, runtime_config=types.SimpleNamespace(chat=shared))
+    _ch.update(1, {"type": "client_hello", "v": 1, "device_id": "device-aaaa", "name": "Desk Pal"})
+    _ch.note_ptt(1, "down")
+    cockpit.note_deferred_tool_result({"tool": "x", "result": "y"})
+    _ch.reset_for_tests()
+    _dp.reset_for_tests()
+    assert shared.items == [] and len(thread.items) == 1
+
+
+def test_shim_model_defaults_to_hermes_codex_and_follows_voice_hermes_shim_model(monkeypatch):
+    """S36-H §3.4: the approval-capable shim id is opt-in by env; unset keeps today's model."""
+    import importlib
+
+    try:
+        monkeypatch.delenv("VOICE_HERMES_SHIM_MODEL", raising=False)
+        assert importlib.reload(hermes_cockpit)._SHIM_MODEL == "hermes-codex"
+        monkeypatch.setenv("VOICE_HERMES_SHIM_MODEL", "hermes-codex-ask")
+        assert importlib.reload(hermes_cockpit)._SHIM_MODEL == "hermes-codex-ask"
+        monkeypatch.setenv("VOICE_HERMES_SHIM_MODEL", "  ")
+        assert importlib.reload(hermes_cockpit)._SHIM_MODEL == "hermes-codex"
+    finally:
+        monkeypatch.delenv("VOICE_HERMES_SHIM_MODEL", raising=False)
+        importlib.reload(hermes_cockpit)

@@ -31,7 +31,9 @@ disagree, SETUP.md wins; tell the user about the mismatch.
 - **Before `./setup.sh`, tell the user what it downloads** — the size and licence table in
   SETUP step 0 (about 6 GB of disk in total; the speech models are CC-BY-4.0) — and get a yes.
   The same goes for the optional `services/tyger/install.sh`: its weights are OpenMDW-1.1 and it
-  needs several GB and a GPU PyTorch build; it does not ask, so ask first.
+  needs several GB and a GPU PyTorch build; it does not ask, so ask first. Also say that the first
+  pipeline start downloads and executes the Silero VAD repository's code through `torch.hub`
+  (unpinned revision, trusted automatically), not only model weights.
 - **Ask before installing it as a service.** Running it in the foreground (step 4) and passing
   the smoke check (section 5 below) finishes the setup. Installing systemd units makes it start at every
   boot — offer that, say what it changes, and only do it if the user says yes.
@@ -90,7 +92,9 @@ test -e brains.json || cp brains.json.example brains.json
 ```
 
 Then edit one entry: `base_url` = the user's `/v1` base, `model` = a model id from their
-`/models`, `available` = `true`.
+`/models`, `available` = `true`. Make it the first available entry, match its URL and model id
+to the step 4 command line, and remove `"local": true` from any endpoint outside the user's
+trust boundary (the flag decides which brains get memory, calendar and place data).
 
 **Run** (step 4), in the foreground first:
 
@@ -107,10 +111,16 @@ BRAINS_JSON=$PWD/brains.json \
   --responses_api_stream
 ```
 
+`dummy` is only for endpoints that accept any key. A hosted endpoint that checks the key
+needs the flag left out and `OPENAI_API_KEY` set in the environment instead (see SETUP step 4); the
+registry's `api_key_file` is used only when switching brains later.
+
 Ready when the log shows `WebSocket server ready, waiting for connections...`. The first start
 downloads ~2.7 GB of models first: expect 2-5 minutes with nothing cached. Don't restart it
 meanwhile; wait for that line (or poll `ss -ltn '( sport = :8765 )'` until it shows a listener).
-Then, in another terminal:
+The pipeline blocks its terminal and must stay running. In a second terminal run the smoke check
+(section 5); after it exits successfully, start the cockpit in that same second terminal (it blocks too,
+so keep both sessions alive):
 
 ```bash
 python3 webclient/serve.py --port 8770
@@ -128,7 +138,9 @@ With the pipeline running (after the `WebSocket server ready` line):
 
 It needs no arguments and exits on its own within about two minutes; there is no need to read it.
 
-Success is exit code `0` and this shape (answer wording and byte count vary by model):
+Success is exit code `0` and this shape (answer wording and byte count vary by model). `SMOKE OK`
+only shows the transport worked: also read that the transcript resembles the question and the
+answer names Paris, with no other client talking:
 
 ```
 heard: What is the capital of France?
@@ -147,10 +159,19 @@ it as a service*: a foreground run (step 4) plus the smoke check (section 5 abov
 Do this section only after the user has said yes to auto-start. SETUP step 6,
 *Run as systemd services*, has both variants with the exact commands:
 
+Before installing, stop the foreground processes you started, check for existing units
+(`systemctl cat patchbay voice-webclient`, and for user units `systemctl --user cat ...` plus the two files in
+`~/.config/systemd/user/`; stop if either exists until the user approves replacing it), render with the
+loopback `sed` lines unless the user wants LAN access, read the rendered `ExecStart=` lines before
+`enable --now`, and repeat the smoke check afterward.
+
 - **System units** (`/etc/systemd/system/`, needs sudo — ask the user).
 - **User units** when there is no sudo: rendered into `~/.config/systemd/user/`, managed with
   `systemctl --user`, and `loginctl enable-linger "$USER"` so they survive logout and start at
   boot.
+
+For a hosted endpoint that checks the key, also apply the `sed` in SETUP step 6 (drop
+`--responses_api_api_key dummy`, enable `EnvironmentFile=` with `OPENAI_API_KEY`) before enabling.
 
 Both templates bind `0.0.0.0`. For a this-machine-only install, apply the two extra `sed`
 lines SETUP gives to bind `127.0.0.1` instead.
@@ -159,8 +180,8 @@ lines SETUP gives to bind `127.0.0.1` instead.
 
 | Thing | Location |
 |---|---|
-| Brain registry | `brains.json` in the repo root; the pipeline reads the path in `BRAINS_JSON` (unset: ~/speech-to-speech/brains.json, not present on this host) |
-| Personas, per-brain model overrides, chosen voice | defaults ~/speech-to-speech/persona.json, model_overrides.json, voice_choice.json (written by the panel on save; none present on this host; override with `VOICE_PERSONA_FILE`, `VOICE_MODEL_OVERRIDES_FILE`, `VOICE_CHOICE_FILE`) |
+| Brain registry | `brains.json` in the repo root; the pipeline reads the path in `BRAINS_JSON` (unset: `~/speech-to-speech/brains.json`; check whether it already exists before creating or replacing it) |
+| Personas, per-brain model overrides, chosen voice | defaults ~/speech-to-speech/persona.json, model_overrides.json, voice_choice.json (written by the panel on save; check whether they already exist before replacing; override with `VOICE_PERSONA_FILE`, `VOICE_MODEL_OVERRIDES_FILE`, `VOICE_CHOICE_FILE`) |
 | Optional vocabulary list (post-transcription term repair; off while the file is absent) | `~/speech-to-speech/vocab.txt` (`VOICE_VOCAB_FILE`) |
 | Cloned voices | `~/speech-to-speech/voices/` (`VOICE_CLONE_DIR`) |
 | Framework install + venv | `~/speech-to-speech-main`, venv at `~/speech-to-speech-main/.venv` (`INSTALL_DIR`) |
@@ -179,8 +200,8 @@ Each row starts with the exact text the software prints.
 | `INSTALL_DIR already exists: <path>` | an earlier attempt left the install directory | remove it if you created it (else ask), or set `INSTALL_DIR` to a fresh path |
 | `Skipping the optional kokoro TTS extra: it does not support Python <version> yet (pocket, the default TTS, is unaffected).` | expected on Python 3.13+ | nothing |
 | `CHECK venv: FAIL no venv at <dir>/.venv (run ./setup.sh first, or set INSTALL_DIR to where it lives)` | no install at that path | run `./setup.sh`, or pass the `INSTALL_DIR` you installed with |
-| `CHECK package-import: FAIL speech_to_speech.brain_control / connections.websocket_streamer did not import (...)` | venv incomplete or patch pack broken | `bash patches/apply.sh`, then `./setup.sh --check` |
-| `CHECK patches-applied: FAIL patch pack is not fully/cleanly applied (run: bash patches/apply.sh)` | `patches/` differs from what is installed | `bash patches/apply.sh`, restart the pipeline |
+| `CHECK package-import: FAIL speech_to_speech.brain_control / connections.websocket_streamer did not import (...)` | venv incomplete or patch pack broken | run the two imports with the venv python (`"$INSTALL_DIR/.venv/bin/python3" -c "import speech_to_speech.brain_control, speech_to_speech.connections.websocket_streamer"`) and diagnose the traceback; if a patch file is the cause, preview with `bash patches/apply.sh --dry-run` (same `INSTALL_DIR`) before applying |
+| `CHECK patches-applied: FAIL patch pack is not fully/cleanly applied (run: bash patches/apply.sh)` | `patches/` differs from what is installed | confirm it is the install you mean (`INSTALL_DIR`), run `bash patches/apply.sh --dry-run`, check the `OVERWRITE` lines (a real run replaces those files, including any edit the user made to them), then `bash patches/apply.sh` and restart the pipeline |
 | `CHECK patches-applied: FAIL patches/apply.sh --dry-run errored: ...` | `apply.sh` could not find the install | the line ends with the fix: `./setup.sh`, or the right `INSTALL_DIR` |
 | `CHECK playwright (optional): FAIL ...` | browser test deps not installed | nothing, unless running the tests (README *Tests*) |
 | `openai.APIConnectionError: Connection error.` at the end of a traceback when the pipeline starts | the LLM endpoint is unreachable; the pipeline warms the model up at boot and exits | fix `--responses_api_base_url`; check with `curl -sf <base>/models` |

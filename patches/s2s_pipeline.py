@@ -1,3 +1,5 @@
+# Modified from huggingface/speech-to-speech (Apache-2.0; see LICENSES/Apache-2.0.txt).
+# This file has been changed from the upstream original by the Patchbay patch pack.
 import argparse
 import json
 import logging
@@ -413,15 +415,30 @@ class VocabSnappingNotifier(TranscriptionNotifier):
         # A final transcript is the only thing that can confirm a gated tool call
         # (voice_tools.confirm_action needs the count to advance after a refusal).
         # Counted before yielding, so the model's next turn already sees it.
+        snapped = vocab_snap.snap_stt_output(transcription)
         if isinstance(transcription, str) or getattr(transcription, "tag", None) == "transcription":
-            if str(getattr(transcription, "text", transcription) or "").strip():
+            owner_words = str(getattr(snapped, "text", snapped) or "").strip()
+            if owner_words:
                 try:
                     from speech_to_speech import voice_tools
 
-                    voice_tools.note_user_utterance()
+                    voice_tools.note_user_utterance(
+                        owner_words,
+                        getattr(transcription, "turn_id", None),
+                        getattr(transcription, "turn_revision", None),
+                    )
                 except Exception as e:  # never break the transcript path
                     logger.warning("note_user_utterance failed: %s", e)
-        yield from super().process(vocab_snap.snap_stt_output(transcription))
+            # A device with its own persona (device_persona) runs this turn on its own runtime
+            # config: its own conversation thread and its persona as the instructions. The
+            # upstream notifier appends the user message to, and builds the request from,
+            # `self.runtime_config`, so it is pointed at the turn's config for the duration.
+            from speech_to_speech import client_hello, device_persona
+
+            with device_persona.turn_runtime_config(self, client_hello.origin_for_turn()):
+                yield from super().process(snapped)
+            return
+        yield from super().process(snapped)
 
 
 def _build_pipeline_handlers(
@@ -922,8 +939,10 @@ def build_pipeline(
         tts_handler = next((h for h in pipeline_handlers if type(h).__module__.startswith("speech_to_speech.TTS.")), None)
         if llm_handler is not None:
             cockpit = HermesCockpit(
-                text_output_queue=text_output_queue, tts_queue=lm_processed_queue, runtime_config=runtime_config
+                text_output_queue=text_output_queue, tts_queue=lm_processed_queue, runtime_config=runtime_config,
+                floor_state=getattr(websocket_streamer_ref, "floor_state", None),
             )
+            websocket_streamer_ref.announcement_done_callback = cockpit.announcement_audio_done
             voice_tools.set_cockpit(cockpit)
             websocket_streamer_ref.control_callback = BrainControl(
                 llm_handler,

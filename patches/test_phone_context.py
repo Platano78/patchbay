@@ -30,12 +30,16 @@ def _reset_state(monkeypatch):
     """Every test starts from a clean module-level state and default env."""
     monkeypatch.delenv("VOICE_PHONE_CONTEXT", raising=False)
     phone_context._state = None
-    phone_context._geocode_cache.clear()
-    phone_context._geocode_inflight.clear()
+    for name in ("_client_states", "_client_closed_at", "_geocode_cache", "_geocode_inflight"):
+        value = getattr(phone_context, name, None)
+        if hasattr(value, "clear"):
+            value.clear()
     yield
     phone_context._state = None
-    phone_context._geocode_cache.clear()
-    phone_context._geocode_inflight.clear()
+    for name in ("_client_states", "_client_closed_at", "_geocode_cache", "_geocode_inflight"):
+        value = getattr(phone_context, name, None)
+        if hasattr(value, "clear"):
+            value.clear()
 
 
 def _seed_place(lat, lon, place):
@@ -93,6 +97,19 @@ def test_update_all_invalid_rejected():
     ok = phone_context.update({"lat": 999, "lon": -999})
     assert ok is False
     assert phone_context.snapshot() is None
+
+
+def test_unscoped_update_prunes_expired_client_state(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(phone_context.time, "time", lambda: now[0])
+    monkeypatch.setenv("VOICE_PHONE_CONTEXT", "on")
+    phone_context.update({"lat": 40.0, "lon": -73.0}, client_id="stale")
+    phone_context.note_client_closed("stale")
+    now[0] += phone_context._PLACES_DISCONNECT_GRACE_S + 1
+
+    assert phone_context.update({"battery_pct": 50}) is True
+    assert not phone_context._client_states
+    assert not phone_context._client_closed_at
 
 
 def test_update_empty_dict_rejected():
@@ -155,6 +172,48 @@ def test_location_respects_custom_max_age():
 def test_location_none_when_only_one_coord_present():
     phone_context.update({"lat": 1.5})  # lon never sent
     assert phone_context.location() is None
+
+
+def test_places_fix_is_client_scoped_and_graces_disconnect(monkeypatch):
+    phone_context.update({"lat": 1.0, "lon": 2.0}, client_id="a")
+    phone_context.update({"lat": 3.0, "lon": 4.0}, client_id="b")
+    phone_context.note_client_closed("b")
+    assert phone_context.fix_for_places() == (3.0, 4.0)
+    now = time.time()
+    monkeypatch.setattr(phone_context.time, "time", lambda: now + 601)
+    assert phone_context.fix_for_places() == (1.0, 2.0)
+    # Ambient/weather keep the original process-wide 30 minute freshness.
+    assert phone_context.location() == (3.0, 4.0)
+
+
+def test_state_for_places_prefers_turn_origin_fix():
+    phone_context.update({"lat": 1.0, "lon": 2.0}, client_id="origin")
+    phone_context.update({"lat": 3.0, "lon": 4.0}, client_id="newest")
+    assert phone_context.state_for_places("origin")["lat"] == 1.0
+    assert phone_context.state_for_places()["lat"] == 3.0
+
+
+def test_places_reverse_geocode_uses_local_db_without_http(monkeypatch):
+    monkeypatch.setenv("VOICE_PLACES_DB", "fixture.sqlite")
+    monkeypatch.setitem(sys.modules, "requests", _raising_requests())
+    fake_places = types.SimpleNamespace(locality_near=lambda lat, lon: "Local Town, State")
+    monkeypatch.setitem(sys.modules, "patches.places", fake_places)
+    import patches
+    monkeypatch.setattr(patches, "places", fake_places, raising=False)
+    assert phone_context._reverse_geocode(12.345678, 65.432198) == "Local Town, State"
+
+
+def test_nominatim_fallback_is_off_by_default_and_rounds_when_enabled(monkeypatch):
+    calls = []
+    payload = {"address": {"city": "Fallback Town", "state": "State"}}
+    fake = types.SimpleNamespace(get=lambda url, **kwargs: (calls.append(kwargs["params"]) or types.SimpleNamespace(
+        raise_for_status=lambda: None, json=lambda: payload)))
+    monkeypatch.setitem(sys.modules, "requests", fake)
+    assert phone_context._reverse_geocode(12.345678, 65.432198).startswith("latitude")
+    assert calls == []
+    monkeypatch.setenv("VOICE_NOMINATIM_FALLBACK", "on")
+    assert phone_context._reverse_geocode(12.345678, 65.432198) == "Fallback Town, State"
+    assert calls == [{"format": "jsonv2", "lat": 12.346, "lon": 65.432}]
 
 
 # ── VOICE_PHONE_CONTEXT=off ───────────────────────────────────────────────
@@ -222,6 +281,7 @@ def test_ambient_line_coarse_coords_until_the_lookup_lands(monkeypatch):
 
 
 def test_reverse_geocode_uses_payload_and_caches(monkeypatch):
+    monkeypatch.setenv("VOICE_NOMINATIM_FALLBACK", "on")
     calls = []
 
     class _FakeResponse:
@@ -272,6 +332,7 @@ def test_failed_geocode_is_not_cached(monkeypatch):
 
 
 def test_successful_geocode_is_cached(monkeypatch):
+    monkeypatch.setenv("VOICE_NOMINATIM_FALLBACK", "on")
     payload = {"address": {"city": "Austin", "state": "Texas"}}
     fake = types.SimpleNamespace(
         get=lambda *a, **kw: types.SimpleNamespace(raise_for_status=lambda: None, json=lambda: payload)
@@ -282,6 +343,7 @@ def test_successful_geocode_is_cached(monkeypatch):
 
 
 def test_geocode_cache_is_bounded_and_evicts_oldest(monkeypatch):
+    monkeypatch.setenv("VOICE_NOMINATIM_FALLBACK", "on")
     for i in range(phone_context._GEOCODE_CACHE_MAX):
         phone_context._geocode_cache[(float(i), 0.0)] = f"place {i}"
     oldest = (0.0, 0.0)
@@ -450,7 +512,7 @@ def _fake_httpx_client(responses):
 
 
 def test_get_weather_falls_back_to_phone_context_location(monkeypatch):
-    phone_context.update({"lat": 30.27, "lon": -97.74})
+    phone_context.update({"lat": 30.267812, "lon": -97.743219})
     forecast_payload = {"current_weather": {"temperature": 21.0, "windspeed": 5.0, "weathercode": 1}}
     fake_client_cls, calls = _fake_httpx_client([_FakeWeatherResponse(forecast_payload)])
     monkeypatch.setattr(voice_tools.httpx, "Client", fake_client_cls)

@@ -1,8 +1,10 @@
 [
   {
-    "id": "hacker", "name": "Terminal", "swatch": ["#141310", "#33ff66"],
-    "avatar": {
-      "lighting": { "ambientColor": "#001a00", "ambientIntensity": 1, "keyColor": "#33ff66", "keyIntensity": 30 }
-    }
+    "id": "hacker",
+    "name": "Terminal",
+    "swatch": [
+      "#141310",
+      "#33ff66"
+    ]
   }
 ]

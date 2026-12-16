@@ -5,9 +5,9 @@
 //     shell when offline. index.html changes on every deploy with no
 //     version stamp (this repo has no build step and no VERSION file), so a
 //     cache-first shell would silently serve a stale cockpit after a pull.
-//   - same-origin static GETs (theme CSS/JSON, avatar assets, icons,
+//   - same-origin static GETs (theme CSS/JSON, character player, icons,
 //     manifest.json, audio clips) -> stale-while-revalidate.
-//   - DYNAMIC_PATHS below, any non-GET, and any cross-origin request -> left
+//   - DYNAMIC_PATHS and NETWORK_ONLY_PREFIXES below, any non-GET, and any cross-origin request -> left
 //     alone entirely (no respondWith call), so they reach the network
 //     exactly as if this service worker did not exist. The control
 //     WebSocket isn't a fetch and is never routed through here either way.
@@ -30,6 +30,12 @@ const OFFLINE_SHELL = "./index.html";
 // dynamic route, or actually adding subdirectory support, must change BOTH
 // this list and the client's fetch calls, or neither.
 const DYNAMIC_PATHS = new Set(["/models", "/v1/models", "/ha/stream", "/ha/states", "/ha/intent", "/persona-voices.json", "/personas.json"]);
+
+// Character files an installer drops in (webclient/characters/local/) change
+// without a deploy of this app, so they are network-only: a fresh install must
+// show on the next reload, never a stale cached engine. Absolute for the same
+// reason DYNAMIC_PATHS is.
+const NETWORK_ONLY_PREFIXES = ["/characters/local/"];
 
 self.addEventListener("install", (event) => {
   // Deliberately NO self.skipWaiting() here. This is a live voice
@@ -69,6 +75,7 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
   if (DYNAMIC_PATHS.has(url.pathname)) return;
+  if (NETWORK_ONLY_PREFIXES.some((p) => url.pathname.startsWith(p))) return;
 
   if (isNavigationRequest(request)) {
     event.respondWith(

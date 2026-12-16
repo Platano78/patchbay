@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
+import re
 import time
 from contextlib import contextmanager
 from math import gcd
@@ -14,7 +16,8 @@ import httpx
 import numpy as np
 from rich.console import Console
 
-from speech_to_speech import filler_clips, tts_capabilities
+from speech_to_speech import client_hello, device_persona, filler_clips, tts_capabilities
+from speech_to_speech.speaker_tags import SpeakerCue
 from speech_to_speech.baseHandler import BaseHandler
 from speech_to_speech.pipeline.cancel_scope import CancelScope
 from speech_to_speech.pipeline.handler_types import TTSIn, TTSOut
@@ -52,6 +55,43 @@ KNOWN_POCKET_VOICE_PRESETS = frozenset(
 )
 
 
+_STYLE_CHANNELS = ("instructions", "prefix")
+# Request keys owned by other flags; `extra_body` may not override them.
+_EXTRA_BODY_RESERVED = ("model", "input", "voice", "response_format", "stream_format", "instructions")
+_STYLE_SEPARATORS = (" - ", " \u2013 ", " \u2014 ")
+
+
+def _parse_extra_body(raw: str) -> dict[str, Any]:
+    raw = (raw or "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError(f"remote_speech_extra_body is not valid JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("remote_speech_extra_body must be a JSON object")
+    for key in _EXTRA_BODY_RESERVED:
+        if key in parsed:
+            raise ValueError(
+                f"remote_speech_extra_body may not set {key!r}: it is owned by another remote_speech_* flag"
+            )
+    return parsed
+
+
+def _prefix_style(style: str | None, from_affect: bool) -> str:
+    """The text for the leading "(...)" description. A per-turn affect note is
+    "<what this moment is> - <how it should sound>": only the part after the last
+    separator is a voice style. Operator instructions are used whole. Parentheses
+    are removed (a stray one would end the description early)."""
+    style = (style or "").strip()
+    if from_affect:
+        cut = max(style.rfind(sep) + len(sep) if sep in style else -1 for sep in _STYLE_SEPARATORS)
+        if cut > 0 and style[cut:].strip():
+            style = style[cut:].strip()
+    return style.replace("(", "").replace(")", "").strip()
+
+
 class RemoteSpeechTTSHandler(BaseHandler[TTSIn, TTSOut]):
     """TTS handler for any server implementing OpenAI's ``/v1/audio/speech`` protocol.
 
@@ -86,9 +126,12 @@ class RemoteSpeechTTSHandler(BaseHandler[TTSIn, TTSOut]):
         source_sample_rate: int = REMOTE_SAMPLE_RATE,
         stream_format: str = "",
         runon_chars_per_s: float = 0.0,
+        style_channel: str = "instructions",
+        extra_body: str = "",
         connect_timeout_s: float = 1.0,
         read_timeout_s: float = 10.0,
-        max_duration_s: float = 15.0,
+        max_duration_s: float = 0.0,
+        stall_lag_s: float = 10.0,
         failure_threshold: int = 3,
         cooldown_s: float = 30.0,
         pocket_kwargs: Optional[dict[str, Any]] = None,
@@ -114,7 +157,11 @@ class RemoteSpeechTTSHandler(BaseHandler[TTSIn, TTSOut]):
         self.fallback_preload = fallback_preload
         self.model = model
         self.voice = voice
-        filler_clips.set_voice_getter(lambda: self.voice)  # pre-rendered fillers follow the active persona voice
+        # Pre-rendered fillers follow the voice of the turn: a device persona's own voice on its
+        # turns (device_persona), otherwise the active persona voice.
+        filler_clips.set_voice_getter(
+            lambda: device_persona.voice_for_origin(client_hello.origin_for_turn()) or self.voice
+        )
         # Empty/whitespace stays empty -- an operator-supplied instruct (or none
         # at all, the default) is respected as-is. See DEFAULT_INSTRUCTIONS.
         self.instructions = (instructions or "").strip()
@@ -125,9 +172,26 @@ class RemoteSpeechTTSHandler(BaseHandler[TTSIn, TTSOut]):
         self.source_sample_rate = source_sample_rate
         self.stream_format = (stream_format or "").strip()
         self.runon_chars_per_s = runon_chars_per_s
+        self.style_channel = (style_channel or "instructions").strip()
+        if self.style_channel not in _STYLE_CHANNELS:
+            raise ValueError(
+                f"remote_speech_style_channel must be one of {' | '.join(_STYLE_CHANNELS)}, got {style_channel!r}"
+            )
+        self.extra_body = _parse_extra_body(extra_body)
         self.connect_timeout_s = connect_timeout_s
         self.read_timeout_s = read_timeout_s
-        self.max_duration_s = max_duration_s
+        # The fixed total-duration cap is gone (a healthy stream of any length plays to the end);
+        # the flag is still accepted so existing unit files keep starting. Replaced by the stall
+        # watchdog in _stream_remote: read_timeout_s (no bytes) and stall_lag_s (falling behind).
+        if max_duration_s:
+            logger.warning(
+                "remote-speech: max_duration_s=%s is ignored -- there is no total-duration cap any more; "
+                "streams end only on a stall (read_timeout_s of silence, or audio more than "
+                "stall_lag_s=%.0fs behind real time)",
+                max_duration_s,
+                stall_lag_s,
+            )
+        self.stall_lag_s = stall_lag_s
         self.failure_threshold = failure_threshold
         self.cooldown_s = cooldown_s
 
@@ -364,7 +428,7 @@ class RemoteSpeechTTSHandler(BaseHandler[TTSIn, TTSOut]):
         with httpx.stream("POST", url, json=retry_payload, timeout=timeout) as response:
             yield response
 
-    def _stream_remote(self, text: str, affect: str | None = None) -> Iterator[TTSOut]:
+    def _stream_remote(self, text: str, affect: str | None = None, voice: str | None = None) -> Iterator[TTSOut]:
         """Stream PCM audio from the remote server, resampled and blocked to match
         the pipeline's output contract. Raises on any failure (connect error, HTTP
         error, the total-duration cap, a mid-stream disconnect, or an implausibly
@@ -381,8 +445,10 @@ class RemoteSpeechTTSHandler(BaseHandler[TTSIn, TTSOut]):
             "input": text,
             "response_format": "pcm",
         }
-        if self.voice:
-            payload["voice"] = self.voice
+        # `voice` is the turn's own (a device persona or one of its speakers); otherwise the
+        # server's current voice.
+        if voice or self.voice:
+            payload["voice"] = voice or self.voice
         if self.stream_format:
             payload["stream_format"] = self.stream_format
         # Omitted (never sent as an empty string) unless there's something to
@@ -399,22 +465,46 @@ class RemoteSpeechTTSHandler(BaseHandler[TTSIn, TTSOut]):
                 )
         else:
             resolved_instructions = affect
-        if resolved_instructions and tts_capabilities.get_capabilities(self).accepts_instructions:
+        if self.style_channel == "prefix":
+            # The text channel always exists, so accepts_instructions is not consulted.
+            # `text` stays the SPOKEN text: the run-on cap below must not see the prefix.
+            style = _prefix_style(resolved_instructions, from_affect=not self.instructions)
+            if style:
+                # Exactly one space after the ")": glued on, the voice model can treat the
+                # text as part of the style and run on into invented speech (27.8 s for an 8 s line).
+                payload["input"] = re.sub(r" {2,}", " ", f"({style}) {text.lstrip()}")
+        elif resolved_instructions and tts_capabilities.get_capabilities(self).accepts_instructions:
             payload["instructions"] = resolved_instructions
+        # Merged last, but its keys can never collide with the ones above (refused at setup).
+        payload.update(self.extra_body)
+        # One INFO line per synthesis request: the exact text sent (style prefix and sound tags
+        # included) and the resolved voice, so a garbled utterance can be replayed byte for byte.
+        logger.info(
+            "remote-speech request: voice=%r style_channel=%s input=%r",
+            payload.get("voice"),
+            self.style_channel,
+            payload.get("input"),
+        )
 
         gen = self.cancel_scope.generation if self.cancel_scope else None
         start = perf_counter()
-        deadline = start + self.max_duration_s
+        first_audio_at: float | None = None
         first_chunk = True
         total_bytes_received = 0
-        runon_cap_s = 2.0 + len(text) / self.runon_chars_per_s if self.runon_chars_per_s > 0 else None
+        # Measured voxcpm2 speech runs ~0.07 s/char; 7 chars/s is ~2x slower than that, plus 2 s, floor 3 s.
+        runon_cap_s = max(3.0, 2.0 + len(text) / self.runon_chars_per_s) if self.runon_chars_per_s > 0 else None
+        runon_cut = False
         floor_bytes = self.source_sample_rate * 2 // 10  # 100 ms of source audio
 
         # Connect timeout kept short and separate from the read (inter-chunk) timeout
         # so a stopped remote (ECONNREFUSED) fails instantly instead of hanging.
         # Neither timeout alone bounds a slow trickle -- an HTTP read timeout resets
-        # on every byte -- so `deadline` below is the real duration cap (mirrors
-        # chat_completions_language_model.py's total-duration watchdog).
+        # on every byte -- so the lag check below ends a stream whose audio falls more than
+        # `stall_lag_s` behind real time (a healthy stream runs at or above 1x, so its lag stays
+        # at or under zero however long the text is; there is deliberately NO total-duration cap).
+        # Once audio has been spoken, a stall ends the chunk like the run-on cut does (no
+        # raise, no pocket replay in another voice, no failure counted); before any audio
+        # nothing was spoken, so it fails over as before.
         timeout = httpx.Timeout(
             connect=self.connect_timeout_s,
             read=self.read_timeout_s,
@@ -430,18 +520,26 @@ class RemoteSpeechTTSHandler(BaseHandler[TTSIn, TTSOut]):
 
         with self._open_speech_stream(payload, timeout) as response:
             response.raise_for_status()
-            for raw_chunk in response.iter_bytes():
-                # A chunk that crosses the run-on cap is cut (below), not timed
-                # out, even if it arrived after the deadline: raising here would
-                # replay the already-spoken start via pocket.
+            chunks = iter(response.iter_bytes())
+            while True:
+                try:
+                    raw_chunk = next(chunks)
+                except StopIteration:
+                    break
+                except httpx.ReadTimeout:
+                    # No bytes for read_timeout_s: the stream stalled.
+                    if not yielded_any:
+                        raise
+                    logger.warning(
+                        "remote-speech: stall -- no audio for %.0fs after %.1fs was received; ending the chunk",
+                        self.read_timeout_s,
+                        total_bytes_received / 2 / self.source_sample_rate,
+                    )
+                    return
                 runon_crossed = (
                     runon_cap_s is not None
                     and (total_bytes_received + len(raw_chunk)) / 2 / self.source_sample_rate > runon_cap_s
                 )
-                if time.monotonic() > deadline and not runon_crossed:
-                    raise TimeoutError(
-                        f"remote-speech synthesis exceeded {self.max_duration_s:.0f}s total-duration cap"
-                    )
                 if gen is not None and self.cancel_scope is not None and self.cancel_scope.is_stale(gen):
                     logger.info("TTS generation cancelled (interruption)")
                     return
@@ -459,9 +557,35 @@ class RemoteSpeechTTSHandler(BaseHandler[TTSIn, TTSOut]):
                             "-- nothing was spoken, treating as a failed synthesis"
                         )
                     logger.warning(
-                        "remote-speech: run-on cut -- %d-char text capped at %.1fs, received %.1fs of audio",
-                        len(text),
+                        "remote-speech run-on cut: expected<=%.1fs got>%.1fs voice=%s input=%r",
                         runon_cap_s,
+                        runon_cap_s,
+                        payload.get("voice"),
+                        payload.get("input"),
+                    )
+                    # Keep audio up to the bound only, then flush it below with a short fade-out.
+                    keep = int((runon_cap_s * self.source_sample_rate - (total_bytes_received - len(raw_chunk)) / 2) * 2)
+                    keep = max(0, min(len(raw_chunk), keep)) // 2 * 2
+                    runon_cut = True
+                    data = byte_remainder + raw_chunk[:keep]
+                    usable = len(data) - (len(data) % 2)
+                    if usable:
+                        audio_buffer.append(np.frombuffer(data[:usable], dtype="<i2").astype(np.float32) / 32768.0)
+                        buffer_size += usable // 2
+                    break
+                if first_audio_at is None:
+                    first_audio_at = time.monotonic()
+                lag_s = (time.monotonic() - first_audio_at) - total_bytes_received / 2 / self.source_sample_rate
+                if self.stall_lag_s > 0 and lag_s > self.stall_lag_s:
+                    if not yielded_any:
+                        raise TimeoutError(
+                            f"remote-speech stall: audio {lag_s:.1f}s behind real time before anything was spoken"
+                        )
+                    logger.warning(
+                        "remote-speech: stall -- audio %.1fs behind real time (budget %.0fs) after %.1fs received; "
+                        "ending the chunk",
+                        lag_s,
+                        self.stall_lag_s,
                         total_bytes_received / 2 / self.source_sample_rate,
                     )
                     return
@@ -523,6 +647,12 @@ class RemoteSpeechTTSHandler(BaseHandler[TTSIn, TTSOut]):
         else:
             audio_int16 = leftover
 
+        if runon_cut:
+            fade_n = min(len(audio_int16), int(self.sample_rate * 0.03))
+            if fade_n:
+                ramp = np.linspace(1.0, 0.0, fade_n, dtype=np.float32)
+                audio_int16 = audio_int16.copy()
+                audio_int16[-fade_n:] = (audio_int16[-fade_n:] * ramp).astype(np.int16)
         for i in range(0, len(audio_int16), self.blocksize):
             # Same barge-in rule as the in-loop blocks: a cancel that lands after the
             # last in-loop check must not leak the tail of the cancelled reply.
@@ -570,11 +700,17 @@ class RemoteSpeechTTSHandler(BaseHandler[TTSIn, TTSOut]):
         # voice-audition or hermes-cockpit call sites has no `affect`
         # attribute at all, and must send no instruct either.
         affect = getattr(tts_input, "affect", None)
+        voice = getattr(tts_input, "voice", None)
+        if getattr(tts_input, "speaker_cue", False):
+            # Into the audio queue ahead of this segment's audio, whichever engine speaks it, so
+            # the clients learn who is talking exactly when that voice starts.
+            yield SpeakerCue(getattr(tts_input, "speaker", None), getattr(tts_input, "cancel_generation", None))
 
         if self.base_url is not None and self._circuit_allows_remote():
             console.print(f"[green]ASSISTANT: {text}")
             try:
-                for chunk in self._stream_remote(text, affect):
+                stream = self._stream_remote(text, affect, voice) if voice else self._stream_remote(text, affect)
+                for chunk in stream:
                     yield chunk
                 self._record_success()
                 return

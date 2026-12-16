@@ -142,7 +142,7 @@ def test_remote_backend_detected_via_base_url():
 def test_remote_probe_names_the_configured_model():
     # audio.cpp lists a model's voice_presets only when ?model= names it; a bare
     # GET returns {"voices": []} and every preset (the persona voices) was then
-    # rejected as an unknown custom voice (2026-11-02, VoxCPM2 on the rig).
+    # rejected as an unknown custom voice (2026-11-02, VoxCPM2 on the speech server).
     server = _CountingVoicesServer([(200, {"voices": ["the-system"]})])
     try:
         caps = tc.get_capabilities(_RemoteHandler(server.base_url, model="voxcpm2"))

@@ -1,0 +1,6 @@
+{"v": 1, "engine": "../fixture.wasm", "default": "side",
+ "characters": [
+  {"id": "side", "name": "Side", "kind": 9, "file": "../raster.fx", "accent": "#99ff99",
+   "extra": {"side": "side.fx"}},
+  {"id": "plain", "name": "Plain", "kind": 1, "file": "../raster.fx", "accent": "#66ccff"}
+ ]}

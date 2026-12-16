@@ -4,45 +4,20 @@ third-party works. Their own licenses govern their respective code.
 1. huggingface/speech-to-speech
    https://github.com/huggingface/speech-to-speech
    License: Apache License 2.0
-   Not vendored here — `setup.sh` clones and pins it at a specific commit.
-   `patches/` contains an overlay pack of modified files from this framework
-   (see patches/README.md for exactly which files and why).
+   The framework checkout is not vendored here — `setup.sh` clones and pins
+   it at a specific commit. `patches/` does redistribute six files that
+   replace and modify framework source files (the ones `patches/apply.sh`
+   copies over `connections/websocket_streamer.py`, `s2s_pipeline.py`,
+   `LLM/lm_output_processor.py`, `LLM/chat_completions_language_model.py`,
+   `VAD/vad_handler.py` and `arguments_classes/module_arguments.py`). Those
+   six remain under the Apache License 2.0 (full text: LICENSES/Apache-2.0.txt)
+   and each carries a header comment marking it as modified. The other files in
+   `patches/` are new files written for this project (MIT, see LICENSE).
 
-2. met4citizen/TalkingHead
-   https://github.com/met4citizen/TalkingHead
-   License: MIT
-   The webclient's avatar rendering code under `webclient/avatar/vendor/`
-   integrates with this library.
-
-3. Bundled avatar heads (webclient/avatar/model/*.glb)
-   Twelve example heads ship. They are NOT uniformly licensed — see
-   webclient/avatar/model/LICENSE-NOTE.txt for the per-file terms:
-   - Six are redistributed from the met4citizen/TalkingHead repository,
-     mirroring its own public distribution: mpfb.glb (CC0, public domain);
-     brunette.glb and brunette-t.glb (Ready Player Me, CC BY-NC 4.0);
-     avatarsdk.glb (AvatarSDK), avaturn.glb (Avaturn) and vroid.glb
-     (VRoid Studio), each for non-commercial use.
-   - Six were generated for this project (old-man, young-woman,
-     heavyset-neutral, professional-woman, young-man, elder-woman) from
-     MakeHuman Community asset packs declared CC0; the mesh, morph and
-     texture content is CC0, and the embedded rig derives from the
-     TalkingHead project's MPFB rig (MIT, attributed here).
-   The MIT License in LICENSE does not cover these assets. For any
-   non-personal use, check each head's terms or replace it with one you
-   have rights to.
-
-4. Vendored libraries (webclient/avatar/vendor/)
-   - three.js (MIT) — 3D rendering.
-   - met4citizen/TalkingHead modules (MIT) — 3D head render + lip-sync glue,
-     with small local patches marked LOCAL VENDOR PATCH inline (meshopt decoder wiring and
-     the upstream armature-root fallback).
-   - HeadAudio by Mika Suominen (MIT, see its LICENSE) — real-time
-     audio-driven viseme detection (webclient/avatar/vendor/headaudio/).
-
-5. Fonts (webclient/themes/fonts/)
+2. Fonts (webclient/themes/fonts/)
    Cinzel — SIL Open Font License (see OFL.txt alongside the font files).
 
-6. Downloaded at install or first run — NOT redistributed here
+3. Downloaded at install or first run — NOT redistributed here
    Fetched from their own sources onto the user's machine, under their own
    licences:
    - PyTorch (torch, torchaudio), CPU wheels — BSD-3-Clause.
@@ -51,28 +26,37 @@ third-party works. Their own licenses govern their respective code.
      CC-BY-4.0. Optional: kyutai/pocket-tts (clone-capable, gated) —
      CC-BY-4.0.
    - snakers4/silero-vad (voice activity detection) — MIT.
+   - OpenStreetMap extracts (optional local places map, fetched from Geofabrik
+     by scripts/places_import.sh) — © OpenStreetMap contributors, ODbL
+     (https://www.openstreetmap.org/copyright).
    - Optional: openWakeWord — code Apache-2.0; its pre-trained models,
      including hey_jarvis, are CC BY-NC-SA 4.0 (non-commercial).
-   SETUP.md step 0 lists sizes and where each lands.
+   SETUP.md step 0 estimates the standard installation's downloads; the
+   optional feature guides in SETUP.md step 6 describe extra packages, caches and weights.
 
-Theme reference images and the 2D still-avatar source image used during
-development are NOT redistributed (see .gitignore) — supply your own image
-for the 2D avatar path. Nothing in this NOTICE grants rights to any asset
-not present in the repository.
+4. Adapted or bundled in this repository
+   - examples/tools/home_assistant.py — command-parsing policies adapted from
+     the Fulloch project (MIT, per the comment in that file).
+   - examples/tools/make_picture.py — a small set of song-lyric check
+     patterns copied by hand from another project by this project's author;
+     no third-party code.
+   - webclient/stall/stall1-4.wav — short filler clips. The commit that added
+     them (8b45600) records them as pre-synthesized with the pocket-TTS
+     "jean" voice (weights licensed CC-BY-4.0, see above). The repository
+     does not record any further provenance for the voice itself.
+
+Theme reference images used during development are NOT redistributed (see
+.gitignore). Character engines and character files are installed by the user
+(webclient/characters/local/, git-ignored) and are not part of this repository.
+Nothing in this NOTICE grants rights to any asset not present in the repository.
 
 ACKNOWLEDGMENTS / INSPIRATION
 This cockpit stands on ideas borrowed from projects we admire:
 - huggingface/speech-to-speech — the modular STT/LLM/TTS pipeline this
   cockpit drives; the patch pack exists to extend it, not replace it.
-- met4citizen/TalkingHead + HeadAudio (Mika Suominen) — the entire 3D
-  avatar + lip-sync approach, the ready-head roster, and the Blender
-  avatar-creation pipelines documented in that repo shaped this project's
-  avatar architecture end to end.
-- Ready Player Me, AvatarSDK, Avaturn, VRoid Studio, and the MakeHuman/MPFB
-  community — creators of the bundled example heads.
-- The 2D still-image lip-sync path was inspired by classic visual-novel /
-  Live2D-style talking portraits: one image, an audio-driven mouth.
+- met4citizen/TalkingHead + HeadAudio (Mika Suominen) — earlier releases of
+  this cockpit shipped a 3D head built on them; that code and the bundled
+  heads have been removed from the tree (they remain in git history).
 
-This project's own original code (webclient UI beyond the vendored avatar
-library, the patch pack's persona/brain-selector logic, setup scripts, and
+This project's own original code (webclient UI, the patch pack's persona/brain-selector logic, setup scripts, and
 documentation) is licensed under the MIT License — see LICENSE.

@@ -17,10 +17,13 @@ from patches.voice_affect import (
     TurnAffectTracker,
     _parse,
     apply_affect_rule,
+    _parse_tags,
     extract_affect,
     rule_text,
     sanitize_affect,
+    strip_tags,
 )
+from patches import voice_affect as _va
 
 # ── VOICE_AFFECT env parsing (_parse unit tests) ────────────────────────────
 
@@ -457,3 +460,65 @@ def test_split_marker_join_does_not_double_space_when_boundary_kept_its_space():
     _, affect = tracker.feed("turn-1", " Light, warm, amused] rest")
 
     assert affect == "this is a funny mix-up. Light, warm, amused"
+
+
+# ── VOICE_AFFECT_CUE / VOICE_AFFECT_TAGS ────────────────────────────────────
+
+
+def test_default_rule_text_is_byte_identical():
+    assert _va.CUE == "short" and _va.TAGS == ()
+    assert rule_text("on") == AFFECT_RULE
+    assert rule_text("words") == AFFECT_RULE + "\n\n" + AFFECT_WORDS_RULE
+    assert rule_text("off") == ""
+
+
+def test_full_cue_asks_for_pace_pitch_energy_emphasis_and_25_words(monkeypatch):
+    monkeypatch.setattr(_va, "CUE", "full")
+    for state in ("on", "words"):
+        r = rule_text(state)
+        for w in ("pace", "pitch", "energy", "emphasis", "Under twenty-five words"):
+            assert w in r
+        assert "Under fifteen" not in r
+        assert "NEVER put a full stop" in r
+    assert rule_text("off") == ""
+
+
+def test_tags_on_lists_exactly_the_allowed_tags(monkeypatch):
+    monkeypatch.setattr(_va, "TAGS", _parse_tags("laughing, sigh,Surprise-wa"))
+    r = rule_text("on")
+    assert r.startswith(AFFECT_RULE)
+    assert "AT MOST ONE" in r
+    assert "[laughing], [sigh], [Surprise-wa]." in r
+    assert "[breath]" not in r
+    assert rule_text("words").count("AT MOST ONE") == 1
+
+
+def test_tags_without_affect_on_add_no_paragraph(monkeypatch):
+    monkeypatch.setattr(_va, "TAGS", ("sigh",))
+    assert rule_text("off") == ""
+
+
+def test_invalid_tag_names_dropped_with_warning(caplog):
+    with caplog.at_level("WARNING"):
+        got = _parse_tags("sigh,1bad,has space,a]b,,laughing,sigh," + "x" * 40)
+    assert got == ("sigh", "laughing")
+    assert sum("VOICE_AFFECT_TAGS" in r.message for r in caplog.records) == 1
+    assert _parse_tags(None) == () and _parse_tags("  ") == ()
+
+
+def test_strip_tags_removes_only_allowed():
+    assert strip_tags("[sigh] I'm sorry. [laughing] ok", ("sigh", "laughing")) == "I'm sorry. ok"
+    assert strip_tags("a [sigh] b [other] c [Sigh]", ("sigh",)) == "a b [other] c [Sigh]"
+    assert strip_tags("[affect: x - y] hi [sigh]", ("sigh",)) == "[affect: x - y] hi"
+
+
+def test_strip_tags_untouched_when_nothing_removed_or_off():
+    assert strip_tags("  two  spaces [x] ", ("sigh",)) == "  two  spaces [x] "
+    assert strip_tags("  hi [sigh] ", ()) == "  hi [sigh] "
+    assert strip_tags("  hi [sigh] ") == "  hi [sigh] "  # default TAGS empty
+
+
+def test_tags_paragraph_forbids_laughing_at_your_own_line():
+    # 2026-12-12 phone-app session: [laughing] after every Echo line.
+    from patches.voice_affect import _tags_paragraph
+    assert "Never laugh at your own joke" in _tags_paragraph(("laughing",))

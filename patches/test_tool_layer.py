@@ -287,7 +287,7 @@ def test_weather_success_is_stamped_through_the_real_runner(monkeypatch):
 def test_web_search_no_results_is_not_stamped(monkeypatch, _fake_ddgs):
     _fake_ddgs.hits = []
     out = vt.execute("web_search", {"query": "zzz"})
-    assert out.startswith("I didn't find any web results") and "Checked at" not in out
+    assert out == "I couldn't find that on the web." and "Checked at" not in out
 
 
 def test_real_web_search_runner_is_not_cut_at_the_default_cap(monkeypatch, _fake_ddgs):

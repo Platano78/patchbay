@@ -1,0 +1,9 @@
+[Unit]
+Description=Monthly refresh of the local OpenStreetMap places database
+
+[Timer]
+OnCalendar=Sat *-*-1..7 22:30:00
+Unit=patchbay-places-refresh.service
+
+[Install]
+WantedBy=timers.target

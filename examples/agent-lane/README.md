@@ -2,6 +2,12 @@
 
 ## `verify_contract.py` — run this first
 
+**This is a write-capable test.** It submits a real delegation task, tries a
+deny on an invented approval id and sends a `messages_send` ping to `--target`
+(default `example:1234567890`). Run it against `reference_server.py` (below), or
+against your own server only with permission to submit a test task and message
+a designated test chat. Never use a production agent or destination without approval.
+
 A standalone, stdlib-only contract checker for your own agent-lane server —
 see [`docs/agent-lane.md`](../../docs/agent-lane.md) for the full spec.
 Needs nothing installed: no pipeline, no venv, no third-party packages.
@@ -18,7 +24,7 @@ It replays the exact requests the shipped cockpit code makes (the
 PASS/FAIL/WARN per check. The exit code is 0 when no check FAILs — a WARN
 (for example, a delegation slower than this checker waits for) does not
 change it — and 1 otherwise.
-Point it at your own server before wiring it into the cockpit at all — it
+Point it at a server you are allowed to test before wiring it into the cockpit at all — it
 catches the same failures the pipeline would, without needing a pipeline.
 
 ## `reference_server.py`
@@ -33,6 +39,9 @@ own machine.
 python3 examples/agent-lane/reference_server.py --seed-approval "Restart the router?"
 ```
 
+To exercise a prompt that blocks a delegated task until it is answered (or
+expires after 60 seconds), add `--approval-during-task "Send the email?"`.
+
 Binds `HERMES_SHIM_URL`'s and `HERMES_MCP_URL`'s default ports (8087, 8088)
 so it works with the cockpit's env defaults unchanged. See *Verify your
 wiring* in `docs/agent-lane.md` for the full round-trip walkthrough
@@ -43,7 +52,9 @@ Run `python3 examples/agent-lane/reference_server.py --help` for all flags.
 ## `../../patches/test_agent_lane_reference.py`
 
 The pytest suite covering `reference_server.py` itself. It needs `pytest`,
-`httpx`, and `pydantic` installed, and it must be run **from the repo
+`httpx`, `pydantic`, `numpy` and `openai` installed (the repo's `conftest.py` stops
+collection without them; the framework venv from `setup.sh` has them, so use its
+python, `~/speech-to-speech-main/.venv/bin/python3 -m pytest ...`), and it must be run **from the repo
 root**, not from inside `examples/agent-lane/` or `patches/` — it does
 `from patches import hermes_cockpit`, which fails with `ModuleNotFoundError:
 No module named 'patches'` unless the repo root is on `sys.path` (which
@@ -51,5 +62,5 @@ only happens when pytest is invoked from there):
 
 ```bash
 cd <repo root>
-python3 -m pytest patches/test_agent_lane_reference.py -q
+~/speech-to-speech-main/.venv/bin/python3 -m pytest patches/test_agent_lane_reference.py -q
 ```

@@ -103,6 +103,19 @@ _QUERY_POWER_RE = re.compile(
     r"^\s*(?:please\s+)?is\s+(?:the\s+)?(.+?)\s+(?:on|off)\s*\??\s*$",
     re.IGNORECASE,
 )
+# "check if the kitchen light is on", "what state is the kitchen light (in)", "what's the state of ...".
+_QUERY_CHECK_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:check|see|tell\s+me)\s+(?:if|whether)\s+(?:the\s+)?(.+?)\s+(?:is\s+)?(?:on|off)\s*\??\s*$",
+    re.IGNORECASE,
+)
+_QUERY_STATE_RE = re.compile(
+    r"^\s*(?:please\s+)?what(?:'s|\s+is)\s+the\s+(?:state|status)\s+of\s+(?:the\s+)?(.+?)\s*\??\s*$",
+    re.IGNORECASE,
+)
+_QUERY_STATE_IS_RE = re.compile(
+    r"^\s*(?:please\s+)?what\s+(?:state|status)\s+is\s+(?:the\s+)?(.+?)(?:\s+in)?\s*\??\s*$",
+    re.IGNORECASE,
+)
 _QUERY_TEMP_RE = re.compile(
     r"^\s*(?:please\s+)?what(?:'s|\s+is)\s+the\s+temperature\s+(?:in|at)\s+"
     r"(?:the\s+)?(.+?)\s*\??\s*$",
@@ -202,7 +215,8 @@ def parse_command(text: str) -> Optional[Intent]:
             return Intent("toggle", entity)
         return None
 
-    m = _QUERY_POWER_RE.match(command)
+    m = (_QUERY_POWER_RE.match(command) or _QUERY_CHECK_RE.match(command)
+         or _QUERY_STATE_RE.match(command) or _QUERY_STATE_IS_RE.match(command))
     if m:
         entity = m.group(1).strip()
         if entity and not _is_vague_entity(entity):

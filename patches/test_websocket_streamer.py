@@ -33,6 +33,7 @@ import base64
 import sys
 import threading
 import types
+from pathlib import Path
 from queue import Queue
 
 import pytest
@@ -53,9 +54,14 @@ def _install_stubs():
             setattr(m, k, v)
         return m
 
+    from patches import capabilities as real_capabilities
+    from patches import client_media as real_client_media
+    from patches import client_hello as real_client_hello
+    from patches import client_status as real_client_status
     from patches import echo_gate as real_echo_gate
     from patches import floor_state as real_floor_state
     from patches import phone_context as real_phone_context
+    from patches import reminders as real_reminders
     from patches import transcript_buffer as real_transcript_buffer
     from patches import voice_clone as real_voice_clone
 
@@ -90,10 +96,20 @@ def _install_stubs():
         TextEventItem=object,
     )
     mod("speech_to_speech.turn_stats", turn_stats=types.SimpleNamespace(mark=lambda *a, **kw: None))
+    sys.modules["speech_to_speech.capabilities"] = real_capabilities
+    pkg.capabilities = real_capabilities
     sys.modules["speech_to_speech.voice_clone"] = real_voice_clone
     pkg.voice_clone = real_voice_clone
     sys.modules["speech_to_speech.phone_context"] = real_phone_context
     pkg.phone_context = real_phone_context
+    sys.modules["speech_to_speech.client_media"] = real_client_media
+    pkg.client_media = real_client_media
+    sys.modules["speech_to_speech.client_hello"] = real_client_hello
+    pkg.client_hello = real_client_hello
+    sys.modules["speech_to_speech.client_status"] = real_client_status
+    pkg.client_status = real_client_status
+    sys.modules["speech_to_speech.reminders"] = real_reminders
+    pkg.reminders = real_reminders
     sys.modules["speech_to_speech.transcript_buffer"] = real_transcript_buffer
     pkg.transcript_buffer = real_transcript_buffer
     # Real module, not a stub: the default-OFF test below asserts the actual
@@ -116,6 +132,8 @@ def _install_stubs():
 
 
 _install_stubs()
+from patches import tyger_floor as _real_tyger_floor  # noqa: E402
+sys.modules["speech_to_speech.tyger_floor"] = _real_tyger_floor
 
 import patches.websocket_streamer as websocket_streamer  # noqa: E402
 from patches.websocket_streamer import (  # noqa: E402
@@ -217,6 +235,21 @@ def test_chunk_without_session_reports_out_of_order():
     assert result == {"type": "voice_clone_result", "ok": False, "name": None, "error": "no upload in progress"}
 
 
+def test_memory_list_frame_reaches_brain_control_and_reply_returns_to_client(tmp_path, monkeypatch):
+    import patches.test_brain_control as brain_control_tests
+
+    monkeypatch.setenv("VOICE_MEMORY_DB", str(tmp_path / "memory.sqlite"))
+    control = brain_control_tests._make_brain_control(
+        tmp_path, brains={"desk": {"available": True, "local": True}})
+    streamer = _make_streamer(control.handle)
+    client = _FakeClient([json.dumps({"type": "memory_list"})])
+
+    asyncio.run(streamer._handle_client(client))
+
+    replies = [json.loads(frame) for frame in client.sent]
+    assert any(reply.get("memory_result", {}).get("active") == [] for reply in replies)
+
+
 # ── echo gate wiring ────────────────────────────────────────────────────
 
 CHUNK_BYTES = 512 * 2  # one VAD chunk, matching _handle_client's split
@@ -310,6 +343,51 @@ def test_gate_off_receive_loop_queues_every_chunk(monkeypatch):
 
     queued = _drain(streamer.input_queue)
     assert queued[:3] == [bytes([i]) * CHUNK_BYTES for i in (1, 2, 3)]
+
+
+def test_silent_open_mic_audio_does_not_mark_client_as_input(monkeypatch):
+    from patches import client_hello, client_status
+
+    monkeypatch.delenv("VOICE_ECHO_GATE", raising=False)
+    client = _FakeClient([b"\x00\x00" * 512])
+    client_id = id(client)
+    client_hello.update(client_id, {"type": "client_hello", "v": 1, "device_id": "silent1",
+                                    "name": "Silent Mic", "kind": "browser", "screen": None,
+                                    "images": False, "camera": "none", "input": ["open_mic"]})
+    client_status.update(client_id, {"type": "client_status", "device": "Silent Mic", "battery_pct": 75})
+    client_status._last_input = None
+    noted = []
+    original_note_input = client_status.note_input
+    monkeypatch.setattr(client_status, "note_input", lambda cid: (noted.append(cid), original_note_input(cid)))
+    streamer = _make_streamer()
+    streamer.should_listen.set()
+    asyncio.run(streamer._handle_client(client))
+    assert noted == []
+    assert "Silent Mic: 75 percent; you are talking through it" not in client_status.describe()
+
+
+def test_send_loop_releases_device_origin_at_reply_end(monkeypatch):
+    from patches import client_hello
+
+    monkeypatch.setattr(websocket_streamer, "AUDIO_RESPONSE_DONE", b"__DEVICE_TURN_DONE__")
+    streamer = _make_streamer()
+    streamer.clients.add(_FakeClient())
+    client_hello.update(1, {"type": "client_hello", "v": 1, "device_id": "device1", "name": "Desk",
+                            "kind": "browser", "screen": {"w": 800, "h": 600, "round": False},
+                            "images": True, "camera": "none"})
+    client_hello.note_ptt(1, "down")
+    assert client_hello.origin_for_turn() is not None
+
+    async def drive():
+        task = asyncio.create_task(streamer._send_loop())
+        streamer.output_queue.put(websocket_streamer.AUDIO_RESPONSE_DONE)
+        await asyncio.sleep(0.05)
+        assert client_hello.origin_for_turn() is None
+        streamer.stop_event.set()
+        await task
+
+    asyncio.run(drive())
+    client_hello.reset_for_tests()
 
 
 def test_gate_on_drops_scored_echo_and_passes_the_rest():
@@ -435,7 +513,8 @@ def test_no_audio_send_site_bypasses_the_playback_funnel():
     source = inspect.getsource(WebSocketStreamer._send_loop)
     assert "client.send(data)" not in source
     # four reply-audio sends + the pre-rendered filler send (which can skip opted-out clients)
-    assert source.count("_broadcast_audio") == 5
+    # + the flush ahead of a speaker cue (device persona with several voices)
+    assert source.count("_broadcast_audio") == 6
 
 
 def test_reset_fires_when_the_last_client_disconnects():
@@ -744,6 +823,19 @@ def test_hook_allowed_hosts_entry_restores_a_named_host(monkeypatch):
     conn = _FakeRespondConnection()
     req = _fake_handshake_request({"Origin": "http://evil.example:8770", "Host": "evil.example:8765"})
     assert asyncio.run(streamer._check_same_host_origin(conn, req)) is None
+
+
+def test_hook_empty_origins_env_keeps_same_host_default(monkeypatch):
+    """A defined-but-empty VOICE_WS_ORIGINS parses to no allowlist, so it must
+    behave like unset (same-host Origin check on), not silently disable the check."""
+    _pin_host_env(monkeypatch)
+    streamer = _make_streamer()
+    for raw in ("", "   ", " , "):
+        monkeypatch.setenv("VOICE_WS_ORIGINS", raw)
+        conn = _FakeRespondConnection()
+        req = _fake_handshake_request({"Origin": "http://evil.example:8770", "Host": "box:8765"})
+        asyncio.run(streamer._check_same_host_origin(conn, req))
+        assert conn.responded == (403, "origin not allowed\n"), raw
 
 
 def test_hook_star_disables_host_check(monkeypatch):
@@ -1799,3 +1891,711 @@ def test_turn_filler_ahead_of_the_reply_still_plays(monkeypatch):
     finally:
         fc.cancel()
     assert client.sent[0] == b"\x05\x00" * 500
+
+def _prechange_wire_fixture():
+    """Captured from git show HEAD:patches/websocket_streamer.py before D4.
+
+    The 2026-11-28 capture used a PTT down/1024-byte hold/up through one
+    4000-byte reply. The tuple records both wire directions exactly.
+    """
+    incoming = [
+        json.dumps({"type": "duplex", "on": False}),
+        json.dumps({"type": "ptt", "state": "down"}),
+        bytes([7]) * 1024,
+        json.dumps({"type": "ptt", "state": "up"}),
+    ]
+    outgoing = [b"\x01\x02" * 2000]
+    # Pre-change outbound SHA-256: d20134b0c8196808f949302a17a3e1eb42a83daf898e033b8bb1bcbeff9309c0
+    queued_sha256 = "0f0ead95a62abaaf2b70e5ef16911ce6dfc4ebee6d9679c3d759631197a3bee1"
+    return incoming, outgoing, queued_sha256
+
+
+def _wire_canary(monkeypatch, reachable):
+    import hashlib
+    monkeypatch.setattr(websocket_streamer, "AUDIO_RESPONSE_DONE", b"__RESPONSE_DONE__")
+    monkeypatch.setenv("VOICE_TYGER_URL", "ws://127.0.0.1:8797") if reachable else monkeypatch.delenv("VOICE_TYGER_URL", raising=False)
+    monkeypatch.setattr(websocket_streamer.tyger_floor, "health_reachable", lambda url: reachable)
+    incoming, expected_out, expected_queue = _prechange_wire_fixture()
+    streamer = _make_streamer()
+    streamer.should_listen.set()
+    class RecordingClient(_FakeClient):
+        def __init__(self, frames):
+            super().__init__(frames)
+            self.received = []
+        def __aiter__(self):
+            async def frames():
+                for frame in self._incoming:
+                    self.received.append(frame)
+                    yield frame
+            return frames()
+    client = RecordingClient(incoming)
+    streamer.clients.add(client)
+    streamer.output_queue.put(b"\x01\x02" * 2000)
+    streamer.output_queue.put(websocket_streamer.AUDIO_RESPONSE_DONE)
+
+    async def drive():
+        task = asyncio.create_task(streamer._send_loop())
+        await asyncio.sleep(0.1)
+        streamer.stop_event.set()
+        await task
+
+    asyncio.run(drive())
+    asyncio.run(streamer._handle_client(client))
+    assert client.received == incoming  # client→server
+    assert client.sent == expected_out  # server→client
+    assert hashlib.sha256(b"".join(x for x in _drain(streamer.input_queue) if isinstance(x, bytes))).hexdigest() == expected_queue
+
+
+def test_ptt_byte_identical_tyger_reachable(monkeypatch):
+    _wire_canary(monkeypatch, reachable=True)
+
+
+def test_no_tyger_url_byte_identical(monkeypatch):
+    _wire_canary(monkeypatch, reachable=False)
+
+
+class _FakeFloorSession:
+    opened = []
+
+    def __init__(self, url):
+        self.url = url
+        self.link = types.SimpleNamespace(state="live")
+        self.hops = []
+        self.closed = False
+        self.opened.append(self)
+
+    async def open(self):
+        return self
+
+    async def exchange(self, hop):
+        self.hops.append(hop)
+        return {"hop": len(self.hops) - 1, "events": []}
+
+    async def close(self):
+        self.closed = True
+
+
+def _duplex_streamer(monkeypatch, reachable=True):
+    monkeypatch.setenv("VOICE_TYGER_URL", "ws://127.0.0.1:8797")
+    monkeypatch.setattr(websocket_streamer.tyger_floor, "health_reachable", lambda _: reachable)
+    monkeypatch.setattr(websocket_streamer.tyger_floor, "FloorSession", _FakeFloorSession)
+    _FakeFloorSession.opened.clear()
+    streamer = _make_streamer()
+    streamer.should_listen.set()
+    return streamer
+
+
+def test_duplex_toggle_opens_only_when_reachable(monkeypatch):
+    streamer = _duplex_streamer(monkeypatch)
+    c = _FakeClient([json.dumps({"type": "duplex", "on": True})])
+    asyncio.run(streamer._handle_client(c))
+    assert len(_FakeFloorSession.opened) == 1
+    assert json.loads(c.sent[0]) == {"type": "duplex_state", "state": "live"}
+    assert _FakeFloorSession.opened[0].closed
+
+    streamer = _duplex_streamer(monkeypatch, reachable=False)
+    c = _FakeClient([json.dumps({"type": "duplex", "on": True})])
+    asyncio.run(streamer._handle_client(c))
+    assert _FakeFloorSession.opened == []
+    assert json.loads(c.sent[0])["state"] == "degraded"
+    assert not websocket_streamer.turn_classifier.duplex_owns_turn()
+
+
+def test_duplex_owner_marker_tracks_live_toggle_and_ptt(monkeypatch):
+    tc = websocket_streamer.turn_classifier
+    tc.note_duplex(False)
+    tc.reset_ptt()
+    streamer = _duplex_streamer(monkeypatch)
+    client = _FakeClient()
+
+    async def drive():
+        assert not tc.duplex_owns_turn()
+        assert not tc.ptt_owns_turn(100.0)
+        await streamer._set_duplex(client, True)
+        assert tc.duplex_owns_turn()
+        assert tc.ptt_owns_turn(100.0)
+        await streamer._set_duplex(client, False)
+        assert not tc.duplex_owns_turn()
+        assert not tc.ptt_owns_turn(100.0)
+
+    try:
+        asyncio.run(drive())
+    finally:
+        tc.note_duplex(False)
+        tc.reset_ptt()
+
+
+def test_duplex_owner_marker_clears_on_degradation_and_disconnect(monkeypatch):
+    import struct
+    tc = websocket_streamer.turn_classifier
+    tc.note_duplex(False)
+    streamer = _duplex_streamer(monkeypatch)
+    seen = []
+
+    class DegradingSession(_FakeFloorSession):
+        async def exchange(self, hop):
+            self.link.state = "degraded"
+            return None
+
+    class WatchingClient(_FakeClient):
+        async def send(self, data):
+            if isinstance(data, str) and json.loads(data).get("type") == "duplex_state":
+                seen.append((json.loads(data)["state"], tc.duplex_owns_turn()))
+            await super().send(data)
+
+    async def no_recovery(*_):
+        return None
+
+    monkeypatch.setattr(websocket_streamer.tyger_floor, "FloorSession", DegradingSession)
+    streamer._recover_duplex = no_recovery
+    frame = struct.pack("<4sii", b"TYG1", 0, 0) + bytes(1024)
+    client = WatchingClient([json.dumps({"type": "duplex", "on": True}), *([frame] * 10)])
+    try:
+        asyncio.run(streamer._handle_client(client))
+        assert seen == [("live", True), ("degraded", False)]
+        assert not tc.duplex_owns_turn()
+    finally:
+        tc.note_duplex(False)
+
+
+def test_duplex_owner_marker_clears_when_live_client_disconnects(monkeypatch):
+    tc = websocket_streamer.turn_classifier
+    tc.note_duplex(False)
+    streamer = _duplex_streamer(monkeypatch)
+    seen = []
+
+    class WatchingClient(_FakeClient):
+        async def send(self, data):
+            if isinstance(data, str) and json.loads(data).get("type") == "duplex_state":
+                seen.append((json.loads(data)["state"], tc.duplex_owns_turn()))
+            await super().send(data)
+
+    try:
+        asyncio.run(streamer._handle_client(WatchingClient([json.dumps({"type": "duplex", "on": True})])))
+        assert seen == [("live", True)]
+        assert not tc.duplex_owns_turn()
+    finally:
+        tc.note_duplex(False)
+
+
+def test_duplex_owner_marker_returns_when_degraded_link_recovers(monkeypatch):
+    import time
+    tc = websocket_streamer.turn_classifier
+    tc.note_duplex(False)
+    streamer = _duplex_streamer(monkeypatch)
+
+    class RecoveringSession(_FakeFloorSession):
+        async def open(self):
+            self.link.state = "live"
+            return self
+
+    monkeypatch.setattr(websocket_streamer.tyger_floor, "FloorSession", RecoveringSession)
+    client = _FakeClient()
+
+    async def drive():
+        await streamer._set_duplex(client, True)
+        session = streamer._duplex[id(client)][0]
+        session.link.state = "degraded"
+        session.retry_at = time.monotonic()
+        tc.note_duplex(False)  # receive-loop degradation has already cleared ownership
+        await streamer._recover_duplex(client, session)
+        assert tc.duplex_owns_turn()
+        await streamer._set_duplex(client, False)
+        assert not tc.duplex_owns_turn()
+
+    try:
+        asyncio.run(drive())
+    finally:
+        tc.note_duplex(False)
+
+
+def test_duplex_reply_mic_hits_aligner_not_vad_and_bypasses_wake(monkeypatch):
+    import struct
+    streamer = _duplex_streamer(monkeypatch)
+    streamer.floor_state.is_playing = lambda _: True
+    streamer.wakeword_gate.enabled = True
+    streamer.wakeword_gate.awake = False
+    streamer.wakeword_gate.feed = lambda _: pytest.fail("duplex hit wake gate")
+    tagged = struct.pack("<4sii", b"TYG1", 0, 0) + bytes(1024)
+    c = _FakeClient([json.dumps({"type": "duplex", "on": True}), *([tagged] * 10)])
+    asyncio.run(streamer._handle_client(c))
+    assert len(_FakeFloorSession.opened[0].hops) == 1
+    assert len(_FakeFloorSession.opened[0].hops[0]) == 20481
+    assert _drain(streamer.input_queue) == [sys.modules["speech_to_speech.pipeline.control"].SESSION_END]
+
+
+def test_tts_markers_bracket_only_duplex_client_audio(monkeypatch):
+    streamer = _duplex_streamer(monkeypatch)
+    duplex = _FakeClient()
+    ptt = _FakeClient()
+    streamer.clients.update((duplex, ptt))
+    streamer._duplex[id(duplex)] = (_FakeFloorSession(streamer.tyger_url), websocket_streamer.tyger_floor.HopAligner())
+    async def drive():
+        await streamer._broadcast_audio(b"\x01\x02" * 1600, reply=True)
+        await streamer._broadcast_audio(b"\x03\x04" * 1600, reply=True)
+        await streamer._end_duplex_reply()
+    asyncio.run(drive())
+    assert [json.loads(duplex.sent[0])["type"], duplex.sent[1], duplex.sent[2], json.loads(duplex.sent[3])["type"]] == [
+        "tts_start", b"\x01\x02" * 1600, b"\x03\x04" * 1600, "tts_end"]
+    assert ptt.sent == [b"\x01\x02" * 1600, b"\x03\x04" * 1600]
+
+
+def test_send_loop_emits_duplex_markers_around_reply(monkeypatch):
+    streamer = _duplex_streamer(monkeypatch)
+    monkeypatch.setattr(websocket_streamer, "AUDIO_RESPONSE_DONE", b"__TYGER_REPLY_DONE__")
+    client = _FakeClient()
+    streamer.clients.add(client)
+    streamer._duplex[id(client)] = (_FakeFloorSession(streamer.tyger_url), websocket_streamer.tyger_floor.HopAligner())
+    _run_send_loop(streamer, [b"\x10\x20" * 2000, websocket_streamer.AUDIO_RESPONSE_DONE])
+    assert [json.loads(client.sent[0])["type"], client.sent[1], json.loads(client.sent[2])["type"]] == [
+        "tts_start", b"\x10\x20" * 2000, "tts_end"]
+
+
+def test_snapshot_tyger_key_only_when_url_configured(tmp_path, monkeypatch):
+    from patches import test_brain_control as bc_tests
+    monkeypatch.setenv("VOICE_CHOICE_FILE", str(tmp_path / "voice_choice.json"))
+    streamer = bc_tests._FakeStreamer()
+    streamer.tyger_url = ""
+    streamer.tyger_available = False
+    control = bc_tests._make_brain_control(tmp_path, streamer=streamer)
+    assert "tyger" not in control._config_state()
+    streamer.tyger_url = "ws://127.0.0.1:8797"
+    assert control._config_state()["tyger"] is False
+    streamer.tyger_available = True
+    assert control._config_state()["tyger"] is True
+
+
+def test_tyger_recorded_barge_routes_preroll_before_live_audio(monkeypatch):
+    import pathlib
+    streamer = _duplex_streamer(monkeypatch)
+    client = _FakeClient()
+    streamer.clients.add(client)
+    streamer.floor_state.is_playing = lambda _: True
+    floor = websocket_streamer.tyger_floor.DuplexFloor()
+    streamer._duplex_floor[id(client)] = floor
+    cancelled = []
+    streamer._barge_in = lambda cid, reason: cancelled.append((cid, reason)) or True
+    fixture = json.loads((pathlib.Path(__file__).parent / "fixtures" / "tyger" / "barge.events.json").read_text())
+    event = next(h for h in fixture["hops"] if any(e["kind"] == "BARGE" for e in h["events"]))
+    pcm = b"\x88\x13" * 5120
+    floor.note_audio(pcm, 1.0)
+    asyncio.run(streamer._tyger_actions(client, event, pcm, 1.0))
+    assert cancelled == [(id(client), "tyger")]
+    assert json.loads(client.sent[0]) == {"type": "duck", "gain": .126}
+    assert _drain(streamer.input_queue) == [pcm[i:i + 1024] for i in range(0, len(pcm), 1024)]
+
+
+def test_tyger_degradation_resets_duck(monkeypatch):
+    import struct
+    streamer = _duplex_streamer(monkeypatch)
+    class DegradingSession(_FakeFloorSession):
+        async def exchange(self, hop):
+            streamer._duplex_floor[id(client)].ducked = True
+            self.link.state = "degraded"
+            return None
+    monkeypatch.setattr(websocket_streamer.tyger_floor, "FloorSession", DegradingSession)
+    async def no_recovery(*_):
+        return None
+    streamer._recover_duplex = no_recovery
+    frame = struct.pack("<4sii", b"TYG1", 0, 0) + bytes(1024)
+    client = _FakeClient([json.dumps({"type": "duplex", "on": True}), *([frame] * 10)])
+    asyncio.run(streamer._handle_client(client))
+    assert [json.loads(x) for x in client.sent if isinstance(x, str)][-2:] == [
+        {"type": "duck", "gain": 1.0}, {"type": "duplex_state", "state": "degraded"}]
+
+
+def test_tyger_observe_keeps_incumbent_vad_silence(monkeypatch):
+    import struct
+    monkeypatch.setenv("VOICE_TYGER_MODE", "observe")
+    streamer = _duplex_streamer(monkeypatch)
+    frame = struct.pack("<4sii", b"TYG1", 0, 0) + bytes(1024)
+    client = _FakeClient([json.dumps({"type": "duplex", "on": True}), *([frame] * 10)])
+    asyncio.run(streamer._handle_client(client))
+    assert len([x for x in _drain(streamer.input_queue) if isinstance(x, bytes)]) == 10
+
+
+def test_tyger_act_holds_vad_silence_until_endpoint(monkeypatch):
+    import struct
+    monkeypatch.setenv("VOICE_TYGER_MODE", "act")
+    streamer = _duplex_streamer(monkeypatch)
+    frame = struct.pack("<4sii", b"TYG1", 0, 0) + bytes(1024)
+    client = _FakeClient([json.dumps({"type": "duplex", "on": True}), *([frame] * 10)])
+    asyncio.run(streamer._handle_client(client))
+    assert [x for x in _drain(streamer.input_queue) if isinstance(x, bytes)] == []
+
+
+def test_tyger_act_routes_quiet_user_speech_to_vad(monkeypatch):
+    import struct
+    monkeypatch.setenv("VOICE_TYGER_MODE", "act")
+    streamer = _duplex_streamer(monkeypatch)
+    frame = struct.pack("<4sii", b"TYG1", 0, 0) + (b"\x64\x00" * 512)
+    client = _FakeClient([json.dumps({"type": "duplex", "on": True}), *([frame] * 10)])
+    asyncio.run(streamer._handle_client(client))
+    assert len([x for x in _drain(streamer.input_queue) if isinstance(x, bytes)]) == 10
+
+
+FIXTURES = Path(__file__).parent / "fixtures" / "tyger"
+
+
+def _recorded(name):
+    path = FIXTURES / f"{name}.events.json"
+    assert path.is_file(), f"missing recorded TYGER fixture: {path}"
+    return json.loads(path.read_text())["hops"]
+
+
+def test_streamer_endpoint_commits_vad_once_and_ptt_ignores_it(monkeypatch):
+    streamer = _duplex_streamer(monkeypatch)
+    client = _FakeClient()
+    floor = __import__("patches.tyger_floor", fromlist=["DuplexFloor"]).DuplexFloor()
+    streamer._duplex_floor[id(client)] = floor
+    floor.on_hop({"mode": "listen", "user_rms_dbfs": -18, "events": []}, now=0)
+    event = next(e for h in _recorded("backchannel") for e in h["events"] if e["kind"] == "ENDPOINT")
+    async def drive():
+        await streamer._tyger_actions(client, {"events": [event]}, bytes(1024), 1.0)
+        await streamer._tyger_actions(client, {"events": [event]}, bytes(1024), 1.1)
+    asyncio.run(drive())
+    assert len(_drain(streamer.input_queue)) == websocket_streamer.PTT_UP_FLUSH_CHUNKS
+    ptt = _duplex_streamer(monkeypatch)
+    asyncio.run(ptt._tyger_actions(client, {"events": [event]}, bytes(1024), 1.0))
+    assert _drain(ptt.input_queue) == []
+
+
+def test_prechange_ptt_wire_fixture_matches_existing_canary():
+    path = FIXTURES / "ptt_prechange_wire.json"
+    assert path.is_file(), f"missing prechange PTT wire fixture: {path}"
+    recorded = json.loads(path.read_text())
+    incoming, outgoing, queued_sha = _prechange_wire_fixture()
+    assert recorded["incoming"] == [
+        {"type": "bytes" if isinstance(frame, bytes) else "text",
+         "hex": frame.hex() if isinstance(frame, bytes) else frame.encode().hex()}
+        for frame in incoming]
+    assert recorded["outgoing"] == [frame.hex() for frame in outgoing]
+    assert recorded["queued_sha256"] == queued_sha
+
+
+def test_duplex_off_cleans_up_when_socket_is_closing(monkeypatch):
+    """A socket that is already closing raises on send (websockets' ConnectionClosedOK). Turning duplex off must
+    still drop the floor, cancel the watch task and close the TYGER floor session; before the fix the duck-reset
+    send raised first and leaked all three (one of the two floor slots per such disconnect)."""
+    tc = websocket_streamer.turn_classifier
+    tc.note_duplex(False)
+    streamer = _duplex_streamer(monkeypatch)
+
+    class ClosingClient(_FakeClient):
+        closing = False
+
+        async def send(self, data):
+            if self.closing:
+                raise ConnectionError("socket closing")  # stands in for ConnectionClosedOK
+            await super().send(data)
+
+    client = ClosingClient()
+
+    async def drive():
+        await streamer._set_duplex(client, True)
+        watch = streamer._duplex_watch[id(client)]
+        client.closing = True
+        await streamer._set_duplex(client, False)
+        await asyncio.sleep(0)
+        return watch
+
+    try:
+        watch = asyncio.run(drive())
+        assert id(client) not in streamer._duplex_floor
+        assert id(client) not in streamer._duplex_watch
+        assert watch.cancelled() or watch.done()
+        assert _FakeFloorSession.opened[0].closed
+    finally:
+        tc.note_duplex(False)
+
+
+# ── client_status frames ────────────────────────────────────────────────
+
+
+def _status_frame(**fields):
+    return json.dumps({"type": "client_status", "device": "Watch", **fields})
+
+
+def test_client_status_frame_routed(monkeypatch):
+    seen = []
+    monkeypatch.setattr(websocket_streamer.client_status, "update", lambda cid, msg: seen.append((cid, msg)) or True)
+    streamer = _make_streamer()
+    asyncio.run(streamer._handle_client(_FakeClient([_status_frame(battery_pct=63)])))
+    assert len(seen) == 1
+    client_id, msg = seen[0]
+    assert isinstance(client_id, int)
+    assert msg["device"] == "Watch" and msg["battery_pct"] == 63
+
+
+def test_client_hello_is_stored_and_reconnect_flushes_late_media(monkeypatch):
+    calls = []
+    monkeypatch.setattr(websocket_streamer.client_hello, "update", lambda cid, msg: calls.append((cid, msg)) or True)
+    connected = []
+    monkeypatch.setattr(websocket_streamer.client_media, "client_connected", lambda device_id, cid: connected.append((device_id, cid)))
+    frame = {"type": "client_hello", "v": 1, "device_id": "device1", "name": "Sample"}
+    asyncio.run(_make_streamer()._handle_client(_FakeClient([json.dumps(frame)])))
+    assert len(calls) == 1 and calls[0][1]["name"] == "Sample"
+    assert connected == [("device1", calls[0][0])]
+
+
+def test_client_hello_delivers_missed_reminders_for_that_device(monkeypatch):
+    monkeypatch.setattr(websocket_streamer.client_hello, "update", lambda cid, msg: True)
+    monkeypatch.setattr(websocket_streamer.client_media, "client_connected", lambda device_id, cid: None)
+    seen = []
+    monkeypatch.setattr(websocket_streamer.reminders, "on_client_hello", seen.append)
+    frame = {"type": "client_hello", "v": 1, "device_id": "device1", "name": "Sample"}
+    asyncio.run(_make_streamer()._handle_client(_FakeClient([json.dumps(frame)])))
+    assert seen == ["device1"]
+
+
+def test_reminder_ack_is_routed_with_the_senders_device_id(monkeypatch):
+    from patches import client_hello
+    from patches.test_client_hello import hello
+
+    client_hello.reset_for_tests()
+    monkeypatch.setattr(websocket_streamer.reminders, "on_client_hello", lambda device_id: None)
+    acks = []
+    monkeypatch.setattr(websocket_streamer.reminders, "on_ack", lambda msg, device_id: acks.append((msg, device_id)))
+    frames = [json.dumps(hello(device_id="nook-007", name="Nook")),
+              json.dumps({"type": "reminder_ack", "id": "ab12cd34", "action": "done", "_device_id": "spoofed-1"})]
+    try:
+        asyncio.run(_make_streamer()._handle_client(_FakeClient(frames)))
+    finally:
+        client_hello.reset_for_tests()
+    assert len(acks) == 1
+    msg, device_id = acks[0]
+    assert msg["id"] == "ab12cd34" and msg["action"] == "done" and device_id == "nook-007"
+
+
+def test_streamer_registers_the_reminder_transport(monkeypatch):
+    registered = {}
+    monkeypatch.setattr(websocket_streamer.reminders, "register_transport", lambda **kw: registered.update(kw))
+    streamer = _make_streamer()
+    assert registered["send_to_devices"] == streamer.send_sequence_to
+    assert registered["broadcast"] == streamer.broadcast_sequence
+    assert registered["any_connected"]() is False
+    assert registered["connected_devices"]() == set()
+
+
+def test_send_sequence_to_resolves_device_ids_to_connected_sockets():
+    import time
+    from patches import client_hello
+
+    client_hello.reset_for_tests()
+    streamer = _make_streamer()
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    streamer.loop = loop
+    got = {1: [], 2: []}
+
+    class Client:
+        def __init__(self, key): self.key = key
+        async def send(self, data): got[self.key].append(json.loads(data)["type"])
+
+    first, second = Client(1), Client(2)
+    client_hello.update(id(first), {"type": "client_hello", "v": 1, "device_id": "device1", "name": "One"})
+    client_hello.update(id(second), {"type": "client_hello", "v": 1, "device_id": "device2", "name": "Two"})
+    streamer.clients = {first, second}
+    try:
+        assert streamer.send_sequence_to(["device1"], [{"type": "image_begin"}])
+        deadline = time.time() + 1
+        while not got[1] and time.time() < deadline:
+            time.sleep(0.01)
+        assert got == {1: ["image_begin"], 2: []}
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=1)
+        loop.close()
+        client_hello.reset_for_tests()
+
+
+def test_client_status_disconnect_marks_gone():
+    websocket_streamer.client_status._state.clear()
+    streamer = _make_streamer()
+    asyncio.run(streamer._handle_client(_FakeClient([_status_frame(battery_pct=63)])))
+    entry = websocket_streamer.client_status._state["Watch"]
+    assert entry["gone_at"] is not None
+    websocket_streamer.client_status._state.clear()
+
+
+def test_client_status_notes_ptt_down_and_audio(monkeypatch):
+    noted = []
+    monkeypatch.setattr(websocket_streamer.client_status, "note_input", noted.append)
+    streamer = _make_streamer()
+    streamer.should_listen.set()
+    ptt = json.dumps({"type": "ptt", "state": "down"})
+    asyncio.run(streamer._handle_client(_FakeClient([ptt, b"\x00\x10" * 512])))
+    assert len(noted) == 2 and noted[0] == noted[1]
+    noted.clear()
+    asyncio.run(streamer._handle_client(_FakeClient([json.dumps({"type": "ptt", "state": "up"})])))
+    assert noted == []
+
+
+# ── client_media: image sequences, camera_request answers ───────────────
+
+
+def test_broadcast_sequence_sends_in_order_to_every_client():
+    import threading
+
+    streamer = _make_streamer()
+    loop = asyncio.new_event_loop()
+    t = threading.Thread(target=loop.run_forever, daemon=True)
+    t.start()
+    streamer.loop = loop
+    got = {1: [], 2: []}
+
+    class _C:
+        def __init__(self, n):
+            self.n = n
+
+        async def send(self, data):
+            await asyncio.sleep(0)
+            got[self.n].append(json.loads(data)["seq"])
+
+    streamer.clients = {_C(1), _C(2)}
+    streamer.broadcast_sequence([{"seq": i} for i in range(6)])
+    streamer.broadcast_sequence([{"seq": i} for i in range(6, 9)])
+    import time as _t
+
+    deadline = _t.time() + 3
+    while _t.time() < deadline and any(len(v) < 9 for v in got.values()):
+        _t.sleep(0.02)
+    loop.call_soon_threadsafe(loop.stop)
+    t.join(2)
+    assert got[1] == list(range(9)) and got[2] == list(range(9))
+
+
+def test_camera_frame_with_request_id_skips_rate_limit(monkeypatch, tmp_path):
+    streamer = _make_streamer()
+    cam_path = tmp_path / "cam.jpg"
+    monkeypatch.setattr(websocket_streamer, "_CAMERA_FRAME_PATH", str(cam_path))
+    frame = lambda b: json.dumps({"type": "camera_frame", "data": base64.b64encode(b).decode(), "request_id": "abc123abc123"})
+    asyncio.run(streamer._handle_client(_FakeClient([frame(b"one"), frame(b"two")])))
+    assert cam_path.read_bytes() == b"two"
+
+
+def test_broadcast_sequence_false_without_a_running_loop(recwarn):
+    import warnings
+
+    streamer = _make_streamer()
+    assert streamer.broadcast_sequence([{"a": 1}]) is False  # loop is None
+    streamer.loop = asyncio.new_event_loop()  # exists but never ran
+    assert streamer.broadcast_sequence([{"a": 1}]) is False
+    streamer.loop.close()
+    assert streamer.broadcast_sequence([{"a": 1}]) is False  # closed
+    assert not [w for w in recwarn if "never awaited" in str(w.message)]
+
+
+# ── speaker cues ride the audio queue (device persona, speakers) ─────────
+# (docs/plans/device-persona-tier_spec.md §3, maintainer notes, not in the public export)
+
+
+def _wire(client):
+    out = []
+    for frame in client.sent:
+        if isinstance(frame, (bytes, bytearray)):
+            if out and out[-1][0] == "audio":
+                out[-1] = ("audio", out[-1][1] + bytes(frame))
+            else:
+                out.append(("audio", bytes(frame)))
+        else:
+            out.append(("json", json.loads(frame)))
+    return out
+
+
+def test_speaker_cue_goes_out_after_the_audio_before_it_and_before_the_audio_after_it(monkeypatch):
+    from patches.speaker_tags import SpeakerCue
+
+    streamer, client = _wrapped_streamer(monkeypatch)
+    AO = sys.modules["speech_to_speech.pipeline.messages"].AudioOutput
+    # Small chunks stay under the 100 ms send buffer: the cue must flush them first.
+    _run_send_loop(streamer, [
+        SpeakerCue("Bravo", cancel_generation=0),
+        AO(audio=b"\x01\x01" * 100, cancel_generation=0),
+        SpeakerCue("Charlie", cancel_generation=0),
+        AO(audio=b"\x02\x02" * 100, cancel_generation=0),
+        AO(audio=_DONE, cancel_generation=0),
+    ])
+
+    assert _wire(client) == [
+        ("json", {"type": "speaker", "name": "Bravo"}),
+        ("audio", b"\x01\x01" * 100),
+        ("json", {"type": "speaker", "name": "Charlie"}),
+        ("audio", b"\x02\x02" * 100),
+    ]
+
+
+def test_speaker_cue_of_a_cancelled_generation_is_dropped(monkeypatch):
+    from patches.speaker_tags import SpeakerCue
+
+    streamer, client = _wrapped_streamer(monkeypatch, gen=2)
+    AO = sys.modules["speech_to_speech.pipeline.messages"].AudioOutput
+    _run_send_loop(streamer, [SpeakerCue("Bravo", cancel_generation=1), AO(audio=_DONE, cancel_generation=2)])
+    assert _wire(client) == []
+
+
+def test_speaker_cue_is_not_reply_audio_for_fillers():
+    from patches import filler_clips
+    from patches.speaker_tags import SpeakerCue
+
+    assert filler_clips._is_reply_audio(SpeakerCue("Bravo")) is False
+
+
+def test_control_frames_carry_the_senders_device_id_and_never_a_forged_one():
+    """The device persona tier is per sender: BrainControl learns the sender from the
+    streamer, which takes it from that socket's client_hello. A `_device_id` in the
+    client's own JSON is overwritten."""
+    from patches import client_hello
+
+    client_hello.reset_for_tests()
+    seen = []
+
+    def control(msg):
+        seen.append(dict(msg))
+        return {"type": "config_ack", "ok": True}
+
+    streamer = _make_streamer(control)
+    hello = {"type": "client_hello", "v": 1, "device_id": "device-aaaa", "name": "Desk Pal",
+             "kind": "wearable", "screen": None, "images": False, "camera": "none", "input": ["ptt"]}
+    frames = [
+        json.dumps({"type": "config_get", "_device_id": "forged-id"}),
+        json.dumps(hello),
+        json.dumps({"type": "config_set", "_device_id": "forged-id", "persona_scope": "device"}),
+    ]
+    asyncio.run(streamer._handle_client(_FakeClient(frames)))
+    client_hello.reset_for_tests()
+    assert seen[0]["_device_id"] is None
+    assert seen[1]["_device_id"] == "device-aaaa"
+
+
+# ── capabilities_request (docs/plans/capabilities-list_spec.md) ───────────────────────────────────── (maintainer notes, not in the public export)
+
+from patches import capabilities as real_capabilities  # noqa: E402
+
+
+def _ask_capabilities(frames, streamer=None, clients=()):
+    streamer = streamer or _make_streamer()
+    asking = _FakeClient(frames)
+    others = [_FakeClient() for _ in clients or (1,)]
+    streamer.clients.update(others)
+    asyncio.run(streamer._handle_client(asking))
+    return asking, others
+
+
+# ---- gate 1 -------------------------------------------------------------------------------------
+
+def test_capabilities_request_gets_exactly_one_reply_on_that_socket_only(monkeypatch):
+    monkeypatch.setenv("VOICE_AGENT_NAMES", "Atlas,Hermes")
+    asking, others = _ask_capabilities([json.dumps({"type": "capabilities_request", "v": 1})])
+    assert len(asking.sent) == 1
+    msg = json.loads(asking.sent[0])
+    assert msg["type"] == "capabilities" and msg["v"] == 1 and msg["agent_name"] == "Atlas"
+    assert [e["id"] for e in msg["entries"]] == [e["id"] for e in real_capabilities.ENTRIES]
+    assert all(o.sent == [] for o in others)
+
+
+def test_capabilities_wrong_version_or_malformed_request_gets_nothing():
+    for frame in ({"type": "capabilities_request", "v": 2}, {"type": "capabilities_request"}):
+        asking, others = _ask_capabilities([json.dumps(frame)])
+        assert asking.sent == [] and others[0].sent == []

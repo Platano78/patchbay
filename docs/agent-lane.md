@@ -11,6 +11,13 @@ Authority for this document is `patches/hermes_cockpit.py` and
 `patches/voice_tools.py`; a runnable reference implementation of both
 surfaces is in `examples/agent-lane/reference_server.py`.
 
+Agent names are deployment configuration, not parser constants. Set
+`VOICE_AGENT_NAMES` to a comma-separated list of names and recogniser spellings; the first name is used in
+spoken completion lines, receipts, and approval snapshots. The default is
+`Hermes`. `VOICE_AGENT_HANDOFF` controls explicit routing: `both`
+(default) enables the server parser and model tool, `server` disables the
+model delegation tool, and `model` disables server parsing.
+
 ## The two endpoints
 
 | | Env var | Default | Shape |
@@ -22,9 +29,13 @@ If neither answers, the three agent voice tools simply stay unarmed at
 pipeline startup — that's the normal, expected state for most self-hosters,
 not an error condition. Nothing else in the pipeline depends on them.
 
-**Before either endpoint is called for real, `HERMES_MCP_URL` must also
-answer a `tools/list` probe — see the next section. This is a separate,
-required surface, not a suggestion.**
+**The `tools/list` probe on `HERMES_MCP_URL` controls whether the three agent voice
+tools are armed — see the next section. This is a separate, required surface, not a
+suggestion. Independently of that probe, a cockpit thread calls `events_poll` and
+`permissions_list_open` from startup and keeps polling with backoff even if arming
+failed, so pending approvals can appear outside a delegation and any connected client
+can answer them. Point `HERMES_MCP_URL` only at an endpoint whose approvals you intend
+to expose.**
 
 ## A0) The arming probe — `tools/list`, required
 
@@ -39,8 +50,8 @@ Accept: application/json, text/event-stream
 {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
 ```
 
-with a **1.5 second timeout**. The acceptance rule (`_probe()`,
-`patches/voice_tools.py:361-377`) is exact:
+with a **1.5 second timeout**. The acceptance rule (`_probe()` in
+`patches/voice_tools.py`) is exact:
 
 - HTTP status must be 2xx, **and**
 - if the body parses as JSON, it must have **no top-level `"error"` key**.
@@ -51,7 +62,8 @@ with a **1.5 second timeout**. The acceptance rule (`_probe()`,
 
 If this probe fails, `delegate_to_hermes`, `hermes_status`, and
 `send_to_hermes` are **silently never armed** for the lifetime of that
-pipeline run — no error is shown to the user, nothing retries, and the
+pipeline run, or until tools are reloaded from the settings panel (which probes
+again). Setting `VOICE_TOOLS` explicitly skips the probe. No error is shown to the user, the arming probe is not repeated (only a tools reload does that), and the
 tools simply aren't in the model's tool list. The only visible evidence is
 one INFO log line at pipeline startup:
 
@@ -91,7 +103,7 @@ Plain OpenAI chat-completions. The cockpit sends:
 ```json
 POST /v1/chat/completions
 Authorization: Bearer <token>
-{"model": "<HERMES_SHIM_MODEL, unused by you>", "messages": [{"role": "user", "content": "<the task text>"}]}
+{"model": "<VOICE_HERMES_SHIM_MODEL, default hermes-codex; unused by you>", "messages": [{"role": "user", "content": "<the task text>"}]}
 ```
 
 and reads the response as `choices[0].message.content`. That's the entire
@@ -132,6 +144,17 @@ present of, in order: `summary`, `title`, `description`, `tool`, `action`
 `permissionSummary()`). If your agent's approval objects don't already have
 one of those keys, add a `summary` field.
 
+While a delegation runs, the cockpit publishes an `agent_prompts` snapshot
+for connected clients when the open list changes, on connection, and every
+30 seconds while items remain. The frame contains at most four oldest
+items; each `id` is a stable 12-character transport id mapped to the agent's
+full approval id. Clients answer through the existing
+`config_set.permission_respond`; the cockpit resolves that short id before
+calling `permissions_respond`. The browser requires a hold gesture; other
+WebSocket clients can submit an approval directly, and the server validates only
+the request id and the boolean decision (see SECURITY.md: every connected client
+is a trusted operator). The model has no approval tool.
+
 ### `permissions_respond({id, decision})`
 
 `decision` is exactly `"allow-once"` or `"deny"` — no other values. On an
@@ -145,6 +168,11 @@ for an unknown id and puts the real failure inside the payload.
 `target` is `"platform:chat_id"` — whatever your agent's own
 `channels_list`-style addressing uses. `HERMES_TARGET` supplies this string;
 the cockpit never constructs or validates it.
+
+Reply `{"success": true, "message_id": "..."}` when your platform accepted
+the post and `{"error": "..."}` when it did not. The cockpit reports any other
+reply, and a timeout, as unconfirmed (`hermes_status` says so) and never
+retries it.
 
 ## C) Result unwrapping
 
@@ -203,7 +231,8 @@ treat a well-formed error response as if your server were unreachable.
 
 If `HERMES_SHIM_URL` / `HERMES_MCP_URL` don't answer at pipeline startup,
 `delegate_to_hermes`, `hermes_status`, and `send_to_hermes` are simply left
-unarmed (probed once at startup — see the README's *Voice tools* section).
+unarmed (the MCP endpoint is probed at startup and again on a tool reload — see
+the README's *Voice tools* section; the shim is only contacted when a task is delegated).
 This is the default, normal state for most installs, not a degraded one.
 
 ## Env vars
@@ -219,6 +248,8 @@ export HERMES_TARGET="example:1234567890"                # your agent's own plat
 
 ### Stage 1 — check your server against the contract directly, no pipeline needed
 
+**Warning: this checker writes.** It submits a real task and sends a real message. Use the reference server, or get permission and a designated test target first (details below).
+
 `examples/agent-lane/verify_contract.py` is a standalone, stdlib-only
 Python 3 script that replays every request shape above (the `tools/list`
 arming probe, delegation, and all four MCP tools, unwrapped exactly the way
@@ -232,8 +263,14 @@ python3 examples/agent-lane/verify_contract.py \
     --mcp-url http://localhost:8088/mcp
 ```
 
-Run this first, against your own server, before wiring it into the cockpit
-at all. It is the executable form of this whole document — if it doesn't
+This is a write-capable integration test (it needs `--token` for a server that requires one, and always sends the model name `hermes-codex`, whatever `VOICE_HERMES_SHIM_MODEL` says): it submits a real delegation task,
+sends a `permissions_respond` deny for an invented id, and calls `messages_send`
+with a ping to `--target` (default `example:1234567890`). Run it first against
+the bundled reference server (`examples/agent-lane/reference_server.py`), or,
+for your own server, only with permission to submit a test task and message an
+explicitly designated test chat. Never point it at a production agent or
+destination you have not cleared. Use it before wiring the server into the
+cockpit at all. It is the executable form of this whole document — if it doesn't
 pass, the pipeline's arming probe and delegate/status/approve round trip
 won't work either, and this script tells you exactly which check failed
 and why, instead of a silent "the tools never armed."
@@ -261,10 +298,13 @@ cockpit pipeline:
 1. `python3 examples/agent-lane/reference_server.py --seed-approval "Restart the router?"`
    — starts both endpoints on their defaults, with one pending approval.
    (Substitute your own server if you're checking that instead.)
-2. Create `~/.hermes/shim.env` containing a line `HERMES_SHIM_TOKEN=anything`
-   (the reference server doesn't check it unless started with `--token`).
+2. Create a separate token file for this test, for example
+   `~/.hermes/reference-shim.env`, containing a line `HERMES_SHIM_TOKEN=anything`,
+   and point `HERMES_SHIM_TOKEN_FILE` at it, so a real token file is not
+   overwritten (the reference server doesn't check it unless started with `--token`).
 3. Restart the pipeline (arming is probed once at startup).
-4. Say "delegate clean up the kitchen" — the cockpit should hand off, and
+4. Say "Ask Hermes to clean up the kitchen" (with the default agent name; use
+   your `VOICE_AGENT_NAMES` entry otherwise) — the cockpit should hand off, and
    within a few seconds speak/show "I worked on: clean up the kitchen".
 5. Within ~10s (idle poll interval) the seeded approval should appear in
    the cockpit's hold-to-approve gate. Hold to approve it — the reference

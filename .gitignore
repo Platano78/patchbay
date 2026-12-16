@@ -2,11 +2,6 @@
 brains.json
 webclient/certs/
 
-# Non-redistributable avatar assets (images + local-only refs — see NOTICE)
-webclient/avatar/refs/
-webclient/avatar/**/*.png
-webclient/avatar/**/*.jpg
-
 # Dev snapshots / editor backups (not part of the distribution)
 *.bak
 *.bak.pre-*
@@ -16,17 +11,19 @@ webclient/themes/_refs/
 webclient/theme-demos/
 
 # Theme artwork (character/background art used while building the themes).
-# Same rule as the avatar images above and what NOTICE already states: not
-# redistributed. themes.json ships colours and lighting only, so a clone
+# What NOTICE states: not redistributed. themes.json ships colours and lighting only, so a clone
 # renders every theme correctly without these.
 webclient/themes/assets/**/*.png
 webclient/themes/assets/**/*.jpg
 webclient/themes/assets/**/*.webp
 
-# Local-only overlay: your own untracked skins and avatar modules (see
+# Local-only overlay: your own untracked skins (see
 # webclient/themes/THEME-SPEC.md "Local overlay"). Never tracked.
 webclient/themes/local/
-webclient/avatar/local/
+
+# Installed character files + engine; the generic player reads them (see
+# webclient/characters/README.md). Never tracked.
+webclient/characters/local/
 
 # Local tests for your own local-overlay themes. Kept untracked alongside
 # the themes they test.

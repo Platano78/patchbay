@@ -1,0 +1,12 @@
+[Unit]
+Description=Refresh the local OpenStreetMap places database
+
+[Service]
+Type=oneshot
+TimeoutStartSec=2h
+Nice=10
+IOSchedulingClass=idle
+CPUSchedulingPolicy=batch
+WorkingDirectory=%h/patchbay
+Environment=VOICE_PLACES_DB=%h/.local/share/patchbay/places.sqlite
+ExecStart=/usr/bin/env bash %h/patchbay/scripts/places_import.sh us

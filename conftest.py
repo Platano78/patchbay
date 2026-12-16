@@ -52,5 +52,15 @@ def pytest_configure(config):
     import importlib
     import sys
 
-    for _name in ("filler_clips", "turn_classifier", "voice_design"):
+    for _name in ("filler_clips", "turn_classifier", "voice_design", "client_hello", "speaker_tags", "device_persona"):
         sys.modules.setdefault(f"speech_to_speech.{_name}", importlib.import_module(f"patches.{_name}"))
+
+
+@pytest.fixture(autouse=True)
+def _private_memory_store(tmp_path_factory, monkeypatch):
+    # The memory store defaults to the user's real data dir. No test may open it: point every test,
+    # and every subprocess it starts, at a throwaway store unless the test sets its own path.
+    import os
+
+    if "VOICE_MEMORY_DB" not in os.environ:
+        monkeypatch.setenv("VOICE_MEMORY_DB", str(tmp_path_factory.mktemp("memory") / "memory.sqlite"))

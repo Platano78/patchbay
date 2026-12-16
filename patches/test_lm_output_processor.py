@@ -131,6 +131,9 @@ def _install_stubs():
     mod("speech_to_speech.pipeline.queue_types", TextEventItem=object, TextPromptItem=object)
     mod("speech_to_speech.pipeline.speculative_turns", SpeculativeTurnTracker=object)
     mod("speech_to_speech.turn_stats", turn_stats=_TurnStatsRecorder())
+    # Stand-in for LLM/chat.py's make_user_message (the real framework is not installed here).
+    mod("speech_to_speech.LLM")
+    mod("speech_to_speech.LLM.chat", make_user_message=lambda text: _Msg(role="user", content=[_Msg(text=text)]))
     mod("speech_to_speech.utils")
     # _generate_id must hand back a DISTINCT id per call: the id is an
     # identity key during chat compaction, so a stub that returns a constant
@@ -149,8 +152,10 @@ def _install_stubs():
     # voice_affect.py is dependency-free, so exercising the real
     # extraction/env-gate logic costs nothing and the tests below need it.
     from patches import voice_affect as real_voice_affect
+    from patches import promise_guard as real_promise_guard
 
     sys.modules["speech_to_speech.voice_affect"] = real_voice_affect
+    sys.modules["speech_to_speech.promise_guard"] = real_promise_guard
 
 
 _install_stubs()
@@ -180,6 +185,26 @@ class _FakeChat:
     def __init__(self):
         self.tool_outputs: list[tuple[str, object]] = []
         self.buffer: list[object] = []
+
+    def add_item(self, item):
+        self.buffer.append(item)
+
+    def copy(self):
+        clone = _FakeChat()
+        clone.buffer = list(self.buffer)
+        return clone
+
+    def to_transformers_chat(self):
+        return [
+            {
+                "role": item.role,
+                "content": [
+                    {"type": getattr(part, "type", "input_text"), "text": getattr(part, "text", "")}
+                    for part in getattr(item, "content", [])
+                ],
+            }
+            for item in self.buffer
+        ]
 
     def append_tool_output(self, call_id, output_obj):
         self.tool_outputs.append((call_id, output_obj))
@@ -1010,6 +1035,17 @@ def test_stale_end_of_response_is_dropped_so_it_cannot_reopen_the_mic():
     assert len(list(proc.process(_eor(generation=1)))) == 1
 
 
+def test_cancelled_promise_generation_does_not_queue_followup():
+    prompts = Queue()
+    proc = _make_processor(cancel_scope=_Scope(generation=1), text_prompt_queue=prompts)
+    chunk = _text_chunk(generation=1, text="I'll check that for you.")
+
+    list(proc.process(chunk))
+    assert list(proc.process(_eor(generation=0))) == []
+
+    assert prompts.empty()
+
+
 def test_chunks_without_a_generation_are_never_stale():
     """Parrot-lane and cockpit injections carry cancel_generation=None."""
     proc = _make_processor(cancel_scope=_Scope(generation=5))
@@ -1388,3 +1424,436 @@ def test_call_that_raised_may_be_retried(monkeypatch):
     second = _call_round(proc, rc, [("web_search", '{"query": "a"}')])[0]
     assert len(attempts) == 2
     assert _outputs_by_call(rc)[second.call_id] == "result"
+
+
+# ── VOICE_AFFECT_TAGS: tags reach TTS, never clients ────────────────────
+
+
+def test_tags_on_client_text_lacks_tag_and_tts_keeps_it(monkeypatch):
+    monkeypatch.setattr(lm_output_processor.voice_affect, "ENABLED", True)
+    monkeypatch.setattr(lm_output_processor.voice_affect, "TAGS", ("sigh",))
+    tq = Queue()
+    proc = _make_processor(text_output_queue=tq)
+    chunk = _chunk(tools=[], runtime_config=None, text="[affect: bad news - sad and sorry, slow] [sigh] I'm sorry.")
+
+    outputs = list(proc.process(chunk))
+
+    assert outputs[0].text == "[sigh] I'm sorry."
+    assert outputs[0].affect == "bad news - sad and sorry, slow"  # tag never touches the note
+    assert tq.get_nowait().text == "I'm sorry."
+
+
+def test_tags_off_client_and_tts_text_are_both_todays_text(monkeypatch):
+    monkeypatch.setattr(lm_output_processor.voice_affect, "ENABLED", True)
+    assert lm_output_processor.voice_affect.TAGS == ()
+    tq = Queue()
+    proc = _make_processor(text_output_queue=tq)
+    chunk = _chunk(tools=[], runtime_config=None, text="[affect: x - y] [sigh] I'm sorry.")
+
+    outputs = list(proc.process(chunk))
+
+    assert outputs[0].text == "[sigh] I'm sorry."
+    assert tq.get_nowait().text == "[sigh] I'm sorry."
+    assert outputs[0].affect == "x - y"
+
+
+def test_tags_with_affect_off_leave_client_text_alone(monkeypatch):
+    monkeypatch.setattr(lm_output_processor.voice_affect, "TAGS", ("sigh",))
+    tq = Queue()
+    proc = _make_processor(text_output_queue=tq)
+    list(proc.process(_chunk(tools=[], runtime_config=None, text="[sigh] hi")))
+    assert tq.get_nowait().text == "[sigh] hi"
+
+
+# ── Affect log: one INFO line per turn naming the note the brain chose ──
+
+
+def _affect_log(caplog):
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith("Voice affect")]
+
+
+def test_affect_log_names_the_note_once_per_turn(monkeypatch, caplog):
+    monkeypatch.setattr(lm_output_processor.voice_affect, "ENABLED", True)
+    monkeypatch.setattr(lm_output_processor.voice_affect, "TAGS", ("sigh",))
+    proc = _make_processor()
+    with caplog.at_level("INFO", logger=lm_output_processor.logger.name):
+        list(proc.process(_chunk(tools=[], runtime_config=None, text="[affect: bad news - sad, slow] [sigh] I'm sorry.")))
+        list(proc.process(_chunk(tools=[], runtime_config=None, text="It will be okay.")))
+        list(proc.process(_chunk(tools=[], runtime_config=None, turn_id="turn-2", text="Hello.")))
+    assert _affect_log(caplog) == [
+        "Voice affect (turn=turn-1): bad news - sad, slow | tags: sigh",
+        "Voice affect (turn=turn-2): none",
+    ]
+
+
+def test_affect_log_silent_when_affect_is_off(monkeypatch, caplog):
+    proc = _make_processor()
+    with caplog.at_level("INFO", logger=lm_output_processor.logger.name):
+        list(proc.process(_chunk(tools=[], runtime_config=None, text="Hello.")))
+    assert _affect_log(caplog) == []
+
+
+def test_stub_llm_promise_is_followed_up_once_in_same_turn():
+    """Exercise the output processor -> prompt queue -> stub LLM -> processor path."""
+    prompts = Queue()
+    client_events = Queue()
+    proc = _make_processor(text_prompt_queue=prompts, text_output_queue=client_events)
+    rc = _FakeRuntimeConfig()
+
+    class StubLLM:
+        calls = 0
+
+        def generate(self, request):
+            self.calls += 1
+            if self.calls == 1:
+                reply = "You're right, that was stale, let me get a better one for the fans."
+            else:
+                reply = "The joke is: Why did the bicycle fall over? It was two-tired."
+            request.runtime_config.chat.add_item(_Msg(role="assistant", content=[_Msg(text=reply)]))
+            chunk = _chunk(tools=[], runtime_config=request.runtime_config, text=reply)
+            chunk.cancel_generation = None
+            return (
+                chunk,
+                lm_output_processor.EndOfResponse(
+                    turn_id=request.turn_id,
+                    turn_revision=request.turn_revision,
+                    cancel_generation=None,
+                    error=None,
+                ),
+            )
+
+    llm = StubLLM()
+    first_request = lm_output_processor.GenerateResponseRequest(
+        runtime_config=rc, turn_id="turn-1", turn_revision=0, speech_stopped_at_s=None
+    )
+    client_text = []
+    spoken_text = []
+    for item in llm.generate(first_request):
+        spoken_text.extend(output.text for output in proc.process(item) if getattr(output, "text", None))
+        if isinstance(item, lm_output_processor.LLMResponseChunk):
+            client_text.append(client_events.get_nowait().text)
+
+    followup_request = prompts.get_nowait()
+    assert followup_request.turn_id == "turn-1"
+    assert rc.chat.buffer[0].role == "assistant"
+    assert all("Do it now" not in part.text for item in rc.chat.buffer for part in getattr(item, "content", []))
+    followup_messages = followup_request.runtime_config.chat.to_transformers_chat()
+    assert "Do it now" in followup_messages[-1]["content"]
+    for item in llm.generate(followup_request):
+        spoken_text.extend(output.text for output in proc.process(item) if getattr(output, "text", None))
+        if isinstance(item, lm_output_processor.LLMResponseChunk):
+            client_text.append(client_events.get_nowait().text)
+
+    assert client_text == [
+        "You're right, that was stale, let me get a better one for the fans.",
+        "The joke is: Why did the bicycle fall over? It was two-tired.",
+    ]
+    assert spoken_text == client_text
+    assert llm.calls == 2
+    assert prompts.empty()
+    assert len(rc.chat.buffer) == 2
+    assert all(item.role == "assistant" for item in rc.chat.buffer)
+
+
+def test_promise_followup_enqueues_with_validating_pydantic_runtime_config(caplog):
+    """The real RuntimeConfig is pydantic v2 (validate_assignment, chat: Chat).
+
+    Upstream ``speech_to_speech`` is not importable here, so this is a faithful
+    replica of its ``runtime_config.py`` model config. ``_FakeRuntimeConfig`` is a
+    plain class and never validates, which hid a live ``failed to enqueue promise
+    follow-up`` (the duck-typed proxy was rejected as "not an instance of Chat").
+    """
+    from pydantic import BaseModel, ConfigDict
+
+    class _PydanticRuntimeConfig(BaseModel):
+        model_config = ConfigDict(validate_assignment=True, arbitrary_types_allowed=True)
+        chat: _FakeChat
+
+    prompts = Queue()
+    proc = _make_processor(text_prompt_queue=prompts)
+    rc = _PydanticRuntimeConfig(chat=_FakeChat())
+    original_chat = rc.chat
+    chunk = _chunk(tools=[], runtime_config=rc, text="Let me get a better one for the fans.")
+    chunk.cancel_generation = None
+    with caplog.at_level("INFO", logger=lm_output_processor.logger.name):
+        list(proc.process(chunk))
+        list(proc.process(lm_output_processor.EndOfResponse(
+            turn_id="turn-1", turn_revision=0, cancel_generation=None, error=None
+        )))
+
+    assert not [r for r in caplog.records if "failed to enqueue promise follow-up" in r.getMessage()]
+    request = prompts.get_nowait()
+    assert isinstance(request.runtime_config.chat, lm_output_processor._RequestScopedChat)
+    assert "Do it now" in request.runtime_config.chat.to_transformers_chat()[-1]["content"]
+    assert rc.chat is original_chat
+    assert not isinstance(rc.chat, lm_output_processor._RequestScopedChat)
+
+    # The live handler builds its request from chat.copy(), not to_transformers_chat().
+    clone = request.runtime_config.chat.copy()
+    assert clone.buffer[-1].role == "user"
+    assert "Do it now" in clone.buffer[-1].content[0].text
+    assert not any("Do it now" in getattr(p, "text", "") for i in original_chat.buffer for p in getattr(i, "content", []))
+
+
+def test_dropped_promise_followup_does_not_write_nudge_to_chat_history():
+    prompts = Queue()
+    proc = _make_processor(text_prompt_queue=prompts)
+    rc = _FakeRuntimeConfig()
+    chunk = _chunk(tools=[], runtime_config=rc, text="Let me get a better one for the fans.")
+    chunk.cancel_generation = None
+    list(proc.process(chunk))
+    list(proc.process(lm_output_processor.EndOfResponse(
+        turn_id="turn-1", turn_revision=0, cancel_generation=None, error=None
+    )))
+
+    request = prompts.get_nowait()
+    assert "Do it now" in request.runtime_config.chat.to_transformers_chat()[-1]["content"]
+    assert rc.chat.buffer == []
+
+
+def test_failed_first_generation_does_not_queue_promise_followup():
+    prompts = Queue()
+    proc = _make_processor(text_prompt_queue=prompts)
+    rc = _FakeRuntimeConfig()
+    chunk = _chunk(tools=[], runtime_config=rc, text="Let me get a better one for the fans.")
+    chunk.cancel_generation = None
+    list(proc.process(chunk))
+    list(proc.process(lm_output_processor.EndOfResponse(
+        turn_id="turn-1", turn_revision=0, cancel_generation=None, error="generation failed"
+    )))
+
+    assert prompts.empty()
+
+
+def test_promise_followup_is_not_added_after_a_tool_call(monkeypatch):
+    prompts = Queue()
+    proc = _make_processor(text_prompt_queue=prompts)
+    rc = _FakeRuntimeConfig()
+    monkeypatch.setattr(lm_output_processor.voice_tools, "execute", lambda name, args: "tool result")
+
+    chunk = _chunk(
+        tools=[_FakeToolCall("weather", "call-1")],
+        runtime_config=rc,
+        text="I'll check that for you.",
+    )
+    list(proc.process(chunk))
+    list(proc.process(lm_output_processor.EndOfResponse(
+        turn_id="turn-1", turn_revision=0, cancel_generation=None, error=None
+    )))
+
+    assert prompts.qsize() == 1  # exactly the ordinary tool-result follow-up
+    assert rc.chat.tool_outputs[0][1].output == "tool result"
+    assert all(getattr(item, "role", None) != "user" for item in rc.chat.buffer)
+
+
+def test_promise_followup_is_not_added_when_the_server_already_handled_the_request(monkeypatch):
+    """F3 2026-12-14 23:28: the server answered «I'm still making your video.», the guard read that as an
+    unkept promise and a follow-up generation said "Here is your frog jumping into a pond!"."""
+    prompts = Queue()
+    proc = _make_processor(text_prompt_queue=prompts)
+    rc = _FakeRuntimeConfig()
+    monkeypatch.setattr(lm_output_processor.voice_tools, "server_handled_tools", lambda: {"make_picture"}, raising=False)
+
+    chunk = _chunk(tools=[], runtime_config=rc, text="I'm still making your video.")
+    chunk.cancel_generation = None
+    list(proc.process(chunk))
+    list(proc.process(lm_output_processor.EndOfResponse(
+        turn_id="turn-1", turn_revision=0, cancel_generation=None, error=None
+    )))
+
+    assert prompts.empty()
+
+
+def test_promise_followup_is_not_added_on_a_direct_speak_confirm_turn(monkeypatch):
+    prompts = Queue()
+    proc = _make_processor(text_prompt_queue=prompts)
+    rc = _FakeRuntimeConfig()
+    monkeypatch.setattr(lm_output_processor.voice_tools, "server_handled_tools",
+                        lambda: {"delegate_to_hermes", "send_to_hermes", "confirm_action"}, raising=False)
+    chunk = _chunk(tools=[], runtime_config=rc, text="I'll have Atlas do that now.")
+    chunk.cancel_generation = None
+    list(proc.process(chunk))
+    list(proc.process(lm_output_processor.EndOfResponse(
+        turn_id="turn-1", turn_revision=0, cancel_generation=None, error=None
+    )))
+    assert prompts.empty()
+
+
+def test_promise_followup_is_capped_at_one_even_if_followup_also_promises():
+    prompts = Queue()
+    proc = _make_processor(text_prompt_queue=prompts)
+    rc = _FakeRuntimeConfig()
+
+    def response(text):
+        chunk = _chunk(tools=[], runtime_config=rc, text=text)
+        chunk.cancel_generation = None
+        return chunk
+
+    list(proc.process(response("I'll check that for you.")))
+    list(proc.process(lm_output_processor.EndOfResponse(
+        turn_id="turn-1", turn_revision=0, cancel_generation=None, error=None
+    )))
+    followup = prompts.get_nowait()
+    assert followup.turn_id == "turn-1"
+
+    list(proc.process(response("Let me find the right joke.")))
+    list(proc.process(lm_output_processor.EndOfResponse(
+        turn_id="turn-1", turn_revision=0, cancel_generation=None, error=None
+    )))
+
+    assert prompts.empty()
+
+
+# ── device persona: per-speaker segments, voices and cues ────────────────
+# (docs/plans/device-persona-tier_spec.md §3, maintainer notes, not in the public export)
+
+import pytest  # noqa: E402
+
+from patches import device_persona as _dp  # noqa: E402
+
+
+class _SizedChat(_FakeChat):
+    def __init__(self, size=10):
+        super().__init__()
+        self.size = size
+
+    def reset(self):
+        self.buffer = []
+
+
+class _Session:
+    def __init__(self, instructions="Shared."):
+        self.instructions = instructions
+        self.tools = []
+
+    def model_copy(self, update=None):
+        s = _Session(self.instructions)
+        for k, v in (update or {}).items():
+            setattr(s, k, v)
+        return s
+
+
+class _SharedRC:
+    def __init__(self, chat=None, session=None):
+        self.chat = chat or _SizedChat()
+        self.session = session or _Session()
+
+    def model_copy(self, update=None):
+        return _SharedRC(update.get("chat", self.chat), update.get("session", self.session))
+
+
+def _device_rc(voice="voice-a", speakers=None):
+    _dp.reset_for_tests()
+    _dp.set_entry("device-aaaa", {"text": "You are a lighthouse keeper.", "voice": voice, "verbosity": "middle",
+                                  "speakers": speakers or {}})
+    return _dp.runtime_config_for_turn(_SharedRC(), {"device_id": "device-aaaa"})
+
+
+@pytest.fixture
+def _clean_device_tier():
+    _dp.reset_for_tests()
+    yield
+    _dp.reset_for_tests()
+
+
+def _spoken_inputs(outputs):
+    return [o for o in outputs if isinstance(o, lm_output_processor.TTSInput)]
+
+
+def test_speaker_tags_become_one_tts_input_per_segment_with_voice_and_cue(_clean_device_tier):
+    rc = _device_rc(speakers={"Alpha": "", "Bravo": "voice-b"})
+    tq = Queue()
+    proc = _make_processor(text_output_queue=tq)
+
+    outputs = list(proc.process(_chunk(tools=[], runtime_config=rc, text="[Alpha] Battery is 82. [Bravo] On it!")))
+
+    got = [(o.text, o.voice, o.speaker, o.speaker_cue) for o in _spoken_inputs(outputs)]
+    assert got == [("Battery is 82.", "voice-a", "Alpha", True), ("On it!", "voice-b", "Bravo", True)]
+    assert tq.get_nowait().text == "Battery is 82. On it!"  # clients never see a tag
+
+
+def test_speaker_carries_across_chunks_and_cues_only_on_change(_clean_device_tier):
+    rc = _device_rc(speakers={"Bravo": "voice-b", "Charlie": "voice-c"})
+    proc = _make_processor()
+    out = []
+    for text in ("[Bravo] One.", "Two.", "[Charlie] Three."):
+        out += _spoken_inputs(list(proc.process(_chunk(tools=[], runtime_config=rc, text=text))))
+    assert [(o.speaker, o.voice, o.speaker_cue) for o in out] == [
+        ("Bravo", "voice-b", True), ("Bravo", "voice-b", False), ("Charlie", "voice-c", True)]
+
+
+def test_split_tag_is_held_and_unclosed_opener_released_as_words_at_end_of_response(_clean_device_tier):
+    rc = _device_rc(speakers={"Bravo": "voice-b"})
+    tq = Queue()
+    proc = _make_processor(text_output_queue=tq)
+    out = list(proc.process(_chunk(tools=[], runtime_config=rc, text="Okay. [Br")))
+    out += list(proc.process(_chunk(tools=[], runtime_config=rc, text="avo] Go! [Brav")))
+    out += list(proc.process(lm_output_processor.EndOfResponse(turn_id="turn-1", turn_revision=0,
+                                                               cancel_generation=None, error=None)))
+    spoken = [(o.text, o.speaker) for o in _spoken_inputs(out)]
+    # A held opener that never closed was not a tag: its words are spoken, the bracket never.
+    assert spoken == [("Okay.", None), ("Go!", "Bravo"), ("Brav", "Bravo")]
+    assert isinstance(out[-1], lm_output_processor.EndOfResponse)
+    texts = []
+    while not tq.empty():
+        texts.append(getattr(tq.get_nowait(), "text", ""))
+    assert all("[" not in t and "]" not in t for t in texts)
+
+
+def test_device_turn_without_speakers_uses_device_voice_and_leaves_brackets_alone(_clean_device_tier):
+    rc = _device_rc(voice="voice-a")
+    proc = _make_processor()
+    out = _spoken_inputs(list(proc.process(_chunk(tools=[], runtime_config=rc, text="Hello [there]."))))
+    assert [(o.text, o.voice, o.speaker, o.speaker_cue) for o in out] == [("Hello [there].", "voice-a", None, False)]
+
+
+def test_shared_turn_is_unchanged_by_the_device_tier(_clean_device_tier):
+    _device_rc(speakers={"Bravo": "voice-b"})  # another device has speakers; this turn is shared
+    shared = _SharedRC()
+    tq = Queue()
+    proc = _make_processor(text_output_queue=tq)
+    out = _spoken_inputs(list(proc.process(_chunk(tools=[], runtime_config=shared, text="[Bravo] hi."))))
+    assert [(o.text, o.voice, o.speaker, o.speaker_cue) for o in out] == [("[Bravo] hi.", None, None, False)]
+    assert tq.get_nowait().text == "[Bravo] hi."
+
+
+def test_speaker_tracker_is_keyed_by_turn_revision(_clean_device_tier):
+    # A revised turn (same turn_id, new revision) is a new reply: a tag held open by the
+    # superseded revision must not glue onto it.
+    rc = _device_rc(speakers={"Bravo": "voice-b"})
+    proc = _make_processor()
+    list(proc.process(_chunk(tools=[], runtime_config=rc, text="Hi. [Bra", turn_revision=0)))
+    out = _spoken_inputs(list(proc.process(_chunk(tools=[], runtime_config=rc, text="[Bravo] Go.", turn_revision=1))))
+    assert [(o.text, o.speaker, o.speaker_cue) for o in out] == [("Go.", "Bravo", True)]
+
+
+def test_clearing_the_device_persona_mid_reply_keeps_stripping_tags(_clean_device_tier):
+    rc = _device_rc(speakers={"Bravo": "voice-b"})
+    tq = Queue()
+    proc = _make_processor(text_output_queue=tq)
+    list(proc.process(_chunk(tools=[], runtime_config=rc, text="[Bravo] One.")))
+    _dp.set_entry("device-aaaa", None)  # the owner clears the persona while the reply streams
+    out = _spoken_inputs(list(proc.process(_chunk(tools=[], runtime_config=rc, text="[Bravo] Two."))))
+    assert [(o.text, o.speaker, o.voice) for o in out] == [("Two.", "Bravo", "voice-b")]
+    texts = []
+    while not tq.empty():
+        texts.append(tq.get_nowait().text)
+    assert all("[" not in t for t in texts)
+
+
+def test_promise_followup_nudge_offers_an_honest_way_out():
+    """G9 2026-12-15 00:13-00:17: the old nudge ("deliver what you just said") made the model repeat the
+    promise when no tool fit (a mangled agent name); it must be allowed to say it did not do it and ask."""
+    prompts = Queue()
+    proc = _make_processor(text_prompt_queue=prompts)
+    rc = _FakeRuntimeConfig()
+    chunk = _chunk(tools=[], runtime_config=rc, text="I'm on it, I will make sure that probe file gets into place.")
+    chunk.cancel_generation = None
+    list(proc.process(chunk))
+    list(proc.process(lm_output_processor.EndOfResponse(
+        turn_id="turn-1", turn_revision=0, cancel_generation=None, error=None
+    )))
+    nudge = prompts.get_nowait().runtime_config.chat.to_transformers_chat()[-1]["content"]
+    assert "Do it now" in nudge
+    assert "have not done it" in nudge and "ask what they meant" in nudge
+    assert "do not promise it again" in nudge.casefold()

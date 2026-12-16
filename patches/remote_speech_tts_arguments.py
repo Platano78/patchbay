@@ -87,6 +87,23 @@ class RemoteSpeechTTSHandlerArguments:
             "fallback, since the start was already spoken, and not counted as a failure)."
         },
     )
+    remote_speech_style_channel: str = field(
+        default="instructions",
+        metadata={
+            "help": "How the per-turn delivery style reaches the server: 'instructions' (the default: the "
+            "OpenAI `instructions` field) or 'prefix' (a parenthesised description at the start of the "
+            "input text, e.g. '(warm, slow)Hello.'; for servers whose style control lives in the text, "
+            "such as VoxCPM2 on audio.cpp, which ignores `instructions`). Anything else is a startup error."
+        },
+    )
+    remote_speech_extra_body: str = field(
+        default="",
+        metadata={
+            "help": "A JSON object merged verbatim into every request body, e.g. "
+            "'{\"options\": {\"guidance_scale\": 3.0}}'. Keys model, input, voice, response_format, "
+            "stream_format and instructions are refused (other flags own them). Empty (the default): nothing added."
+        },
+    )
     remote_speech_blocksize: int = field(
         default=512,
         metadata={"help": "Size of audio blocks to yield for streaming. Default is 512."},
@@ -103,11 +120,21 @@ class RemoteSpeechTTSHandlerArguments:
         metadata={"help": "Per-read (inter-chunk) timeout in seconds."},
     )
     remote_speech_max_duration_s: float = field(
-        default=15.0,
+        default=0.0,
         metadata={
-            "help": "Hard wall-clock cap on total synthesis duration for one utterance. An HTTP "
-            "read timeout resets on every byte and never fires against a slow trickle, so this "
-            "bounds total duration explicitly instead."
+            "help": "Deprecated and ignored: there is no total-duration cap any more, so a stream of any "
+            "length plays to the end. Setting it only logs a warning. Streams are ended by a stall instead "
+            "(--remote_speech_read_timeout_s of silence, or --remote_speech_stall_lag_s behind real time)."
+        },
+    )
+    remote_speech_stall_lag_s: float = field(
+        default=10.0,
+        metadata={
+            "help": "A trickle defeats the read timeout (it resets on every byte), so the stream also ends "
+            "when its audio falls this many seconds behind real time, measured from the first audio. A "
+            "healthy stream runs at or above real time and never trips it, however long the text. Once "
+            "audio has played the chunk just ends (no pocket replay in another voice); before any audio "
+            "it fails over to pocket. 0 disables."
         },
     )
     remote_speech_failure_threshold: int = field(

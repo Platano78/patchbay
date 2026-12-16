@@ -1,3 +1,5 @@
+# Modified from huggingface/speech-to-speech (Apache-2.0; see LICENSES/Apache-2.0.txt).
+# This file has been changed from the upstream original by the Patchbay patch pack.
 import asyncio
 import base64
 import ipaddress
@@ -17,7 +19,8 @@ from urllib.parse import parse_qs, urlsplit
 import numpy as np
 from websockets.asyncio.server import ServerConnection
 
-from speech_to_speech import filler_clips, phone_context, turn_classifier
+from speech_to_speech import capabilities, client_media, client_hello, client_status, filler_clips, phone_context, reminders, turn_classifier, tyger_floor
+from speech_to_speech.speaker_tags import SpeakerCue
 from speech_to_speech.floor_state import FloorState
 from speech_to_speech.pipeline.control import SESSION_END, PipelineControlMessage, is_control_message
 from speech_to_speech.pipeline.events import PipelineEvent
@@ -434,6 +437,20 @@ class WebSocketStreamer:
         self.tls_server: Any = None
         self._last_cam_write = 0.0
         self._last_screen_write = 0.0
+        # Tools (image tools, look) reach every client through client_media; one image sequence at
+        # a time so two pictures can never interleave on the wire.
+        self._sequence_lock: asyncio.Lock | None = None
+        client_media.register_broadcast(self.broadcast_sequence)
+        client_media.register_targeted(self.send_sequence_to)
+        # Reminders fire on their own thread and reach clients the same way (patches/reminders.py).
+        reminders.register_transport(
+            send_to_devices=self.send_sequence_to,
+            broadcast=self.broadcast_sequence,
+            any_connected=lambda: bool(self.clients),
+            connected_devices=lambda: {
+                d for d, info in client_hello.known_devices().items() if info.get("connected")
+            },
+        )
         # Distinct Host header values already logged as rejected, so a
         # rebinding page retrying can't spam the log (one line per name).
         self._logged_rejected_hosts: set = set()
@@ -445,6 +462,17 @@ class WebSocketStreamer:
         # Who holds the floor: per-client playback (from the client's
         # `playback` frames) plus the user's speech state. Observe-only.
         self.floor_state = FloorState()
+        self.tyger_url = os.environ.get("VOICE_TYGER_URL", "").strip()
+        self.tyger_available = False
+        if self.tyger_url:
+            self.refresh_tyger_available()
+        self._duplex: dict[int, tuple[Any, Any]] = {}
+        self._duplex_floor: dict[int, tyger_floor.DuplexFloor] = {}
+        self._duplex_watch: dict[int, asyncio.Task] = {}
+        self._duplex_recovery: dict[int, asyncio.Task] = {}
+        self._reply_id = 0
+        self._reply_active = False
+        self._reply_announced: set[int] = set()
         # Overlap observe (VOICE_OVERLAP_OBSERVE, default off): mic frames sent
         # while a client is playing a reply are scored by the echo gate under
         # phase=playback and never queued. Meaningful only with the gate
@@ -490,7 +518,10 @@ class WebSocketStreamer:
 
         origins_raw = os.environ.get("VOICE_WS_ORIGINS")
         origins = _parse_ws_origins(origins_raw)
-        if origins_raw is None:
+        if origins is None:
+            # Unset, empty, whitespace-only or commas-only all mean "no allowlist given":
+            # the same-host default applies (an empty value must not silently switch the
+            # Origin check off).
             logger.warning(
                 "WebSocket Origin default: no-Origin clients (native) and Origins matching "
                 "the connected Host are accepted; anything else is rejected. Set "
@@ -586,7 +617,7 @@ class WebSocketStreamer:
                     host_header,
                 )
             return connection.respond(403, "host not allowed\n")
-        if os.environ.get("VOICE_WS_ORIGINS") is None and not _origin_allowed_same_host(origin, host_header):
+        if _parse_ws_origins(os.environ.get("VOICE_WS_ORIGINS")) is None and not _origin_allowed_same_host(origin, host_header):
             logger.warning(
                 "WebSocket connection rejected: Origin %r doesn't match Host %r. "
                 "Set VOICE_WS_ORIGINS to allow it explicitly (see README).",
@@ -595,6 +626,122 @@ class WebSocketStreamer:
             )
             return connection.respond(403, "origin not allowed\n")
         return None
+
+    async def _set_duplex(self, websocket: ServerConnection, on: bool) -> None:
+        client_id = id(websocket)
+        if not on:
+            old = self._duplex.pop(client_id, None)
+            turn_classifier.note_duplex(any(s.link.state == "live" for s, _ in self._duplex.values()))
+            await self._reset_duck(websocket)
+            self._duplex_floor.pop(client_id, None)
+            task = self._duplex_recovery.pop(client_id, None)
+            if task is not None:
+                task.cancel()
+            watch = self._duplex_watch.pop(client_id, None)
+            if watch is not None:
+                watch.cancel()
+            if old is not None:
+                await old[0].close()
+            self._reply_announced.discard(client_id)
+            return
+        if client_id in self._duplex:
+            return
+        if self._duplex or not self.refresh_tyger_available():
+            await websocket.send(json.dumps({"type": "duplex_state", "state": "degraded"}))
+            return
+        session = tyger_floor.FloorSession(self.tyger_url)
+        self._duplex_floor[client_id] = tyger_floor.DuplexFloor()
+        self._duplex_watch[client_id] = asyncio.create_task(self._watch_duplex_floor(websocket))
+        try:
+            await session.open()
+        except Exception:
+            await session.close()
+            session._failed()
+            self._duplex[client_id] = (session, tyger_floor.HopAligner())
+            turn_classifier.note_duplex(False)
+            await websocket.send(json.dumps({"type": "duplex_state", "state": "degraded"}))
+            self._duplex_recovery[client_id] = asyncio.create_task(self._recover_duplex(websocket, session))
+            return
+        self._duplex[client_id] = (session, tyger_floor.HopAligner())
+        turn_classifier.note_duplex(True)
+        await websocket.send(json.dumps({"type": "duplex_state", "state": "live"}))
+
+    def refresh_tyger_available(self) -> bool:
+        self.tyger_available = bool(self.tyger_url and tyger_floor.health_reachable(self.tyger_url))
+        return self.tyger_available
+
+    async def _recover_duplex(self, websocket, session):
+        client_id = id(websocket)
+        try:
+            while self._duplex.get(client_id, (None,))[0] is session and session.link.state == "degraded":
+                await asyncio.sleep(max(0.0, session.retry_at - time.monotonic()))
+                try:
+                    await session.open()
+                except Exception:
+                    await session.close()
+                    session._failed()
+                    continue
+                self._duplex[client_id] = (session, tyger_floor.HopAligner())
+                turn_classifier.note_duplex(True)
+                await self._reset_duck(websocket)
+                await websocket.send(json.dumps({"type": "duplex_state", "state": "live"}))
+                break
+        finally:
+            self._duplex_recovery.pop(client_id, None)
+
+    async def _reset_duck(self, websocket):
+        floor = self._duplex_floor.get(id(websocket))
+        if floor is not None:
+            for action in floor.reset():
+                # _send_or_drop, not send: a closing socket raises ConnectionClosedOK here, and a raise from the
+                # duplex-off path skipped its cleanup (floor, watch task, TYGER floor slot).
+                await self._send_or_drop(websocket, json.dumps(action))
+
+    async def _watch_duplex_floor(self, websocket):
+        client_id = id(websocket)
+        try:
+            while client_id in self._duplex_floor:
+                await asyncio.sleep(.05)
+                duplex = self._duplex.get(client_id)
+                if duplex is None or duplex[0].link.state != "live":
+                    continue
+                floor = self._duplex_floor.get(client_id)
+                if floor is not None:
+                    await self._apply_tyger_actions(websocket, floor.tick(time.monotonic()))
+        except asyncio.CancelledError:
+            pass
+
+    async def _apply_tyger_actions(self, websocket, actions):
+        if os.environ.get("VOICE_TYGER_MODE", "act").lower() == "observe":
+            return
+        for action in actions:
+            if action["type"] == "duck":
+                await websocket.send(json.dumps(action))
+            elif action["type"] == "barge":
+                if self._barge_in(id(websocket), "tyger"):
+                    preroll = action["preroll"]
+                    for offset in range(0, len(preroll), CHUNK):
+                        part = preroll[offset:offset + CHUNK]
+                        if len(part) == CHUNK:
+                            self.input_queue.put(part)
+            elif action["type"] == "commit":
+                # The VAD owns the pipeline's turn boundary. A TYGER endpoint
+                # commits it by the same silence flush used on PTT release.
+                for _ in range(PTT_UP_FLUSH_CHUNKS):
+                    self.input_queue.put(bytes(CHUNK))
+
+    async def _tyger_actions(self, websocket, answer, pcm, now):
+        floor = self._duplex_floor.get(id(websocket))
+        if floor is None:
+            return
+        # The floor sees the user's measured energy, including utterances the
+        # VAD cannot see while a reply owns the output path.
+        samples = np.frombuffer(pcm, dtype="<i2")
+        power = float(np.mean(samples.astype(np.float64) ** 2)) if len(samples) else 0.0
+        dbfs = 20.0 * np.log10(max(np.sqrt(power) / 32768.0, 1e-9))
+        answer = dict(answer, mode="speaking" if self.floor_state.is_playing(id(websocket)) else "listen",
+                      user_rms_dbfs=dbfs)
+        await self._apply_tyger_actions(websocket, floor.on_hop(answer, now))
 
     async def _handle_client(self, websocket: ServerConnection) -> None:
         """Handle a single WebSocket client connection."""
@@ -605,6 +752,11 @@ class WebSocketStreamer:
         ptt_hold = PttHold()  # per connection: dies with the socket, never shared
         if _client_opted_out_of_turn_filler(websocket):
             self._no_turn_filler.add(client_id)
+        try:
+            for activity in client_media.live_activity_snapshot():
+                await websocket.send(json.dumps(activity))
+        except Exception:
+            logger.debug("Client %s: activity snapshot send failed", client_id, exc_info=True)
 
         # Enable listening when first client connects
         if len(self.clients) == 1:
@@ -642,6 +794,45 @@ class WebSocketStreamer:
             async for message in websocket:
                 if isinstance(message, bytes):
                     logger.debug(f"Client {client_id}: Received {len(message)} bytes of audio")
+                    duplex = self._duplex.get(client_id)
+                    if duplex is not None:
+                        session, aligner = duplex
+                        if session.link.state == "live":
+                            try:
+                                hop = aligner.feed(message, self.floor_state.is_playing(client_id))
+                            except ValueError:
+                                logger.warning("Client %s: invalid TYG1 mic frame", client_id)
+                                continue
+                            floor = self._duplex_floor.get(client_id)
+                            now = time.monotonic()
+                            if floor is not None:
+                                floor.note_audio(message[tyger_floor.TAG.size:], now,
+                                                 listening=not self.floor_state.is_playing(client_id))
+                            if hop is not None:
+                                if floor is not None:
+                                    floor.mark_pending(True)
+                                try:
+                                    answer = await session.exchange(hop)
+                                finally:
+                                    if floor is not None:
+                                        floor.mark_pending(False)
+                                if answer is not None:
+                                    await self._tyger_actions(websocket, answer, message[tyger_floor.TAG.size:], now)
+                                if answer is None and session.link.state == "degraded":
+                                    turn_classifier.note_duplex(False)
+                                    await self._reset_duck(websocket)
+                                    await websocket.send(json.dumps({"type": "duplex_state", "state": "degraded"}))
+                                    if client_id not in self._duplex_recovery:
+                                        self._duplex_recovery[client_id] = asyncio.create_task(self._recover_duplex(websocket, session))
+                            if self.floor_state.is_playing(client_id):
+                                continue  # only a confirmed TYGER barge can enter VAD during playback
+                            message = message[tyger_floor.TAG.size:]
+                            # Duplex turn close belongs to TYGER. Hold natural
+                            # silence away from the VAD until ENDPOINT or the
+                            # explicit backstop commits the turn.
+                            if (floor is not None and floor.last_audio_voiced is False
+                                    and os.environ.get("VOICE_TYGER_MODE", "act").lower() != "observe"):
+                                continue
 
                     # Wakeword join-deaf gate (ShayneP-borrow): while enabled and not yet
                     # awake, audio is scored for the wake phrase and never reaches
@@ -649,7 +840,8 @@ class WebSocketStreamer:
                     # jarvis, what's the weather") -- the remainder of that same breath
                     # flows through the normal should_listen path below on the very next
                     # binary frame, so one-breath wake+command works.
-                    if self.wakeword_gate.enabled and not self.wakeword_gate.awake:
+                    duplex_live = duplex is not None and duplex[0].link.state == "live"
+                    if not duplex_live and self.wakeword_gate.enabled and not self.wakeword_gate.awake:
                         was_awake = self.wakeword_gate.awake
                         score = await asyncio.to_thread(self.wakeword_gate.feed, message)
                         if self.wakeword_gate.awake and not was_awake:
@@ -677,7 +869,7 @@ class WebSocketStreamer:
                     # reply, its mic frames feed the echo gate (phase=playback)
                     # and never reach input_queue, whatever should_listen says.
                     # Only reachable with VOICE_OVERLAP_OBSERVE effective.
-                    if self.overlap_observe and self.floor_state.is_playing(client_id):
+                    if not duplex_live and self.overlap_observe and self.floor_state.is_playing(client_id):
                         self._feed_playback_phase(recv_buffer, message)
                         continue
 
@@ -688,6 +880,7 @@ class WebSocketStreamer:
                         chunk_size_bytes = 512 * 2  # 512 samples * 2 bytes per int16
                         recv_buffer.extend(message)
                         num_chunks = 0
+                        voiced_chunks = 0
                         while len(recv_buffer) >= chunk_size_bytes:
                             chunk = bytes(recv_buffer[:chunk_size_bytes])
                             del recv_buffer[:chunk_size_bytes]
@@ -699,8 +892,12 @@ class WebSocketStreamer:
                             # PTT hold: pauses inside a held turn never reach the VAD.
                             if not ptt_hold.admit(chunk):
                                 continue
+                            if client_hello.note_audio(client_id, chunk):
+                                voiced_chunks += 1
                             self.input_queue.put(chunk)
                             num_chunks += 1
+                        if voiced_chunks:
+                            client_status.note_input(client_id)
                         logger.debug(f"Client {client_id}: Queued {num_chunks} chunks for processing")
                     else:
                         logger.debug(f"Client {client_id}: Skipping audio (should_listen not set)")
@@ -715,17 +912,47 @@ class WebSocketStreamer:
                         logger.debug(f"Client {client_id}: ignoring non-object text frame")
                         continue
                     if msg.get("type") == "ptt" and msg.get("state") in ("down", "up"):
+                        client_hello.note_ptt(client_id, msg["state"])
                         turn_classifier.note_ptt(msg["state"])  # Smart Turn never second-guesses a PTT turn
-                    if msg.get("type") == "camera_frame":
-                        await asyncio.to_thread(self._write_camera_frame, msg.get("data"))
+                        if msg["state"] == "down":
+                            client_status.note_input(client_id)
+                    if msg.get("type") == "client_hello":
+                        if client_hello.update(client_id, msg):
+                            client_media.client_connected(msg.get("device_id"), client_id)
+                            # Missed reminders and the upcoming list for this device.
+                            await asyncio.to_thread(reminders.on_client_hello, msg.get("device_id"))
+                            controller = getattr(self.control_callback, "__self__", None)
+                            cockpit = getattr(controller, "cockpit", None)
+                            if cockpit is not None:
+                                cockpit.send_agent_prompts()
+                            logger.info("client_hello received for %s (%s)", msg.get("name"), msg.get("kind"))
+                    elif msg.get("type") == "camera_frame":
+                        req_id = msg.get("request_id")
+                        await asyncio.to_thread(self._write_camera_frame, msg.get("data"), isinstance(req_id, str) and bool(req_id))
+                        client_media.note_camera_frame(req_id, client_id)
+                    elif msg.get("type") == "capabilities_request" and msg.get("v") == 1:
+                        # The "what you can say" list; answers the asking socket only.
+                        await websocket.send(capabilities.reply_json())
+                    elif msg.get("type") == "image_choice":
+                        client_media.note_image_choice(msg, client_id)
+                    elif msg.get("type") == "reminder_ack":
+                        # The sender's device comes from its own hello, never from the frame.
+                        snapshot = client_hello.client_snapshot(client_id)
+                        await asyncio.to_thread(reminders.on_ack, msg, snapshot["device_id"] if snapshot else None)
                     elif msg.get("type") == "screen_frame":
                         await asyncio.to_thread(self._write_screen_frame, msg.get("data"))
                     elif msg.get("type") == "phone_context":
-                        ok = await asyncio.to_thread(phone_context.update, msg)
+                        ok = await asyncio.to_thread(phone_context.update, msg, client_id)
                         if not ok:
                             logger.debug(f"Client {client_id}: phone_context update rejected")
+                    elif msg.get("type") == "client_status":
+                        ok = await asyncio.to_thread(client_status.update, client_id, msg)
+                        if not ok:
+                            logger.debug(f"Client {client_id}: client_status update rejected")
                     elif msg.get("type") == "playback":
                         self._handle_playback(client_id, msg)
+                    elif msg.get("type") == "duplex" and self.tyger_url:
+                        await self._set_duplex(websocket, bool(msg.get("on")))
                     elif msg.get("type") == "barge_in" and self.cancel_scope is not None:
                         self._barge_in(client_id, "client")
                     elif msg.get("type") == "ptt" and ptt_hold_enabled():
@@ -752,7 +979,13 @@ class WebSocketStreamer:
                             await websocket.send(json.dumps(result))
                     elif msg.get("type") == "voice_clone_end":
                         await self._handle_voice_clone_end(client_id, websocket)
-                    elif msg.get("type") in ("config_get", "config_set", "voice_clone_begin") and self.control_callback:
+                    elif (msg.get("type") in ("config_get", "config_set", "places_refresh", "voice_clone_begin")
+                          or (isinstance(msg.get("type"), str) and msg["type"].startswith("memory_"))) and self.control_callback:
+                        # The sender's device id comes from its own client_hello, never from this
+                        # frame: the device persona tier is per sender (any `_device_id` the
+                        # client put here is overwritten).
+                        snapshot = client_hello.client_snapshot(client_id)
+                        msg = {**msg, "_device_id": snapshot["device_id"] if snapshot else None}
                         result = await asyncio.to_thread(self.control_callback, msg)
                         if msg.get("type") == "voice_clone_begin":
                             result = self._resolve_voice_clone_begin_result(client_id, msg, result)
@@ -763,6 +996,18 @@ class WebSocketStreamer:
         except Exception as e:
             logger.error(f"Client {client_id} error: {type(e).__name__}: {e}", exc_info=True)
         finally:
+            task = self._duplex_recovery.pop(client_id, None)
+            if task is not None:
+                task.cancel()
+            watch = self._duplex_watch.pop(client_id, None)
+            if watch is not None:
+                watch.cancel()
+            duplex = self._duplex.pop(client_id, None)
+            turn_classifier.note_duplex(any(s.link.state == "live" for s, _ in self._duplex.values()))
+            self._duplex_floor.pop(client_id, None)
+            if duplex is not None:
+                await duplex[0].close()
+            self._reply_announced.discard(client_id)
             self.clients.discard(websocket)
             self._no_turn_filler.discard(client_id)
             if ptt_hold.active:  # dropped while holding: the process-wide marker must not stay down
@@ -771,6 +1016,9 @@ class WebSocketStreamer:
             self._voice_uploads.abort(client_id)
             self.floor_state.drop_client(client_id)
             self._overlap_window_of.pop(client_id, None)
+            client_status.disconnected(client_id)
+            client_hello.closed(client_id)
+            phone_context.note_client_closed(client_id)
             logger.info(f"Client {client_id} disconnected (finally block)")
 
             if len(self.clients) == 0:
@@ -854,6 +1102,66 @@ class WebSocketStreamer:
         except Exception:
             logger.debug("broadcast_json failed", exc_info=True)
 
+    def broadcast_sequence(self, payloads: list[dict[str, Any]]) -> bool:
+        """Send a list of JSON payloads, in order, to every connected client (image_begin, chunks,
+        image_end). One sequence at a time, so sequences never interleave. Thread-safe, never raises.
+        Returns True only when the send was scheduled on a running loop; False (logged) otherwise."""
+        coro = None
+        try:
+            loop = self.loop
+            if loop is None or loop.is_closed() or not loop.is_running():
+                logger.warning("broadcast_sequence: no running event loop; %d frames dropped", len(payloads))
+                return False
+            frames = [json.dumps(p) for p in payloads]
+
+            async def _send_all() -> None:
+                if self._sequence_lock is None:
+                    self._sequence_lock = asyncio.Lock()
+                async with self._sequence_lock:
+                    for data in frames:
+                        await asyncio.gather(
+                            *[self._send_or_drop(client, data) for client in list(self.clients)],
+                            return_exceptions=True,
+                        )
+
+            coro = _send_all()
+            asyncio.run_coroutine_threadsafe(coro, loop)
+            return True
+        except Exception:
+            logger.warning("broadcast_sequence failed; frames dropped", exc_info=True)
+            if coro is not None:
+                coro.close()  # never scheduled: avoid "coroutine was never awaited"
+            return False
+
+    def send_sequence_to(self, device_ids: list[str], payloads: list[dict[str, Any]]) -> bool:
+        """Send an ordered media sequence to active sockets for the named devices."""
+        coro = None
+        try:
+            loop = self.loop
+            if loop is None or loop.is_closed() or not loop.is_running():
+                logger.warning("send_sequence_to: no running event loop; %d frames dropped", len(payloads))
+                return False
+            target_ids = set(client_hello.clients_for_devices(device_ids))
+            targets = [c for c in self.clients if id(c) in target_ids]
+            frames = [json.dumps(p) for p in payloads]
+
+            async def _send_targets() -> None:
+                if self._sequence_lock is None:
+                    self._sequence_lock = asyncio.Lock()
+                async with self._sequence_lock:
+                    for data in frames:
+                        await asyncio.gather(*[self._send_or_drop(client, data) for client in list(targets)],
+                                             return_exceptions=True)
+
+            coro = _send_targets()
+            asyncio.run_coroutine_threadsafe(coro, loop)
+            return True
+        except Exception:
+            logger.warning("send_sequence_to failed", exc_info=True)
+            if coro is not None:
+                coro.close()
+            return False
+
     def _resolve_voice_clone_begin_result(self, client_id: int, msg: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
         """Given BrainControl's response to a `voice_clone_begin`, open the
         local chunk-buffering session on success. `UploadManager.begin`
@@ -913,14 +1221,15 @@ class WebSocketStreamer:
         result = await asyncio.to_thread(self.control_callback, end_msg)
         await websocket.send(json.dumps(result))
 
-    def _write_camera_frame(self, data: Any) -> None:
+    def _write_camera_frame(self, data: Any, answers_request: bool = False) -> None:
         """Write the latest client camera frame to the tmpfs path the `look` vision
         tool reads. Rate-limited + size-capped, atomic replace, never raises."""
         try:
             if not isinstance(data, str):
                 return
             now = time.monotonic()
-            if now - self._last_cam_write < _CAMERA_MIN_INTERVAL_S:
+            # A frame that answers a camera_request skips the rate limit: the tool is waiting for it.
+            if not answers_request and now - self._last_cam_write < _CAMERA_MIN_INTERVAL_S:
                 return
             raw = base64.b64decode(data, validate=True)
             if not raw or len(raw) > _CAMERA_MAX_BYTES:
@@ -1082,7 +1391,7 @@ class WebSocketStreamer:
         elif kind == "speech_stopped":
             self.floor_state.user_speech_stopped()
 
-    async def _broadcast_audio(self, data: bytes, skip: frozenset[int] = frozenset()) -> None:
+    async def _broadcast_audio(self, data: bytes, skip: frozenset[int] = frozenset(), *, reply: bool = False) -> None:
         """Send one chunk of TTS audio to every client, and record it as the
         echo gate's playback reference.
 
@@ -1098,12 +1407,38 @@ class WebSocketStreamer:
         targets = [client for client in self.clients if id(client) not in skip]
         if not targets:
             return
+        client_media.note_audio_sent()
         self.floor_state.audio_sent()
         try:
             self.echo_gate.note_playback(data)
         except Exception:
             logger.debug("echo gate note_playback failed", exc_info=True)
-        await asyncio.gather(*[self._send_or_drop(client, data) for client in targets], return_exceptions=True)
+        if reply and self._duplex:
+            if not self._reply_active:
+                self._reply_id += 1
+                self._reply_active = True
+            async def send_reply(client):
+                cid = id(client)
+                if cid in self._duplex:
+                    if cid not in self._reply_announced:
+                        await self._send_or_drop(client, json.dumps({"type": "tts_start", "reply_id": self._reply_id, "sample_rate": 24000}))
+                        self._reply_announced.add(cid)
+                    self._duplex[cid][1].note_tts(self._reply_id, data)
+                await self._send_or_drop(client, data)
+            await asyncio.gather(*[send_reply(client) for client in targets], return_exceptions=True)
+        else:
+            await asyncio.gather(*[self._send_or_drop(client, data) for client in targets], return_exceptions=True)
+
+    async def _end_duplex_reply(self):
+        if not self._reply_active:
+            return
+        reply_id = self._reply_id
+        for client in list(self.clients):
+            if id(client) in self._reply_announced:
+                await self._send_or_drop(client, json.dumps({"type": "tts_end", "reply_id": reply_id}))
+                await self._reset_duck(client)
+        self._reply_announced.clear()
+        self._reply_active = False
 
     async def _send_loop(self) -> None:
         """Send audio and text from queues to all connected clients."""
@@ -1120,19 +1455,43 @@ class WebSocketStreamer:
                     if isinstance(audio_chunk, AudioOutput):
                         gen = audio_chunk.cancel_generation
                         audio_chunk = audio_chunk.audio
+                    if isinstance(audio_chunk, SpeakerCue):
+                        # Who speaks the audio that follows (a persona with several voices).
+                        # Ordered with the audio: what is buffered belongs to the previous speaker
+                        # and goes out first. A cancelled reply's cue is dropped like its audio.
+                        stale = (audio_chunk.cancel_generation is not None and self.cancel_scope is not None
+                                 and self.cancel_scope.is_stale(audio_chunk.cancel_generation))
+                        if not stale and self.clients:
+                            if audio_buffer:
+                                data = bytes(audio_buffer)
+                                audio_buffer.clear()
+                                await self._broadcast_audio(data, reply=True)
+                            frame = json.dumps(audio_chunk.frame())
+                            await asyncio.gather(*[self._send_or_drop(c, frame) for c in self.clients],
+                                                 return_exceptions=True)
+                        continue
                     if isinstance(audio_chunk, bytes) and audio_chunk == PIPELINE_END:
                         if audio_buffer and self.clients:
                             data = bytes(audio_buffer)
                             audio_buffer.clear()
-                            await self._broadcast_audio(data)
+                            await self._broadcast_audio(data, reply=True)
+                        await self._end_duplex_reply()
                         break
                     if isinstance(audio_chunk, bytes) and audio_chunk == AUDIO_RESPONSE_DONE:
                         if audio_buffer and self.clients:
                             data = bytes(audio_buffer)
                             audio_buffer.clear()
                             turn_stats.mark("first_audio_out")
-                            await self._broadcast_audio(data)
+                            await self._broadcast_audio(data, reply=True)
+                        await self._end_duplex_reply()
+                        callback = getattr(self, "announcement_done_callback", None)
+                        if callable(callback):
+                            try:
+                                callback()
+                            except Exception:
+                                logger.debug("announcement completion callback failed", exc_info=True)
                         self.should_listen.set()
+                        client_hello.release_turn()
                         logger.debug("Response complete, listening re-enabled")
                         continue
                     if is_control_message(audio_chunk, SESSION_END.kind):
@@ -1174,7 +1533,7 @@ class WebSocketStreamer:
                             audio_buffer.clear()
                             logger.debug(f"Sending {len(data)} bytes of audio to {len(self.clients)} client(s)")
                             turn_stats.mark("first_audio_out")
-                            await self._broadcast_audio(data)
+                            await self._broadcast_audio(data, reply=True)
                 except Empty:
                     # Flush any buffered audio when queue is empty
                     if audio_buffer and self.clients:
@@ -1182,7 +1541,7 @@ class WebSocketStreamer:
                         audio_buffer.clear()
                         logger.debug(f"Flushing {len(data)} bytes of audio to {len(self.clients)} client(s)")
                         turn_stats.mark("first_audio_out")
-                        await self._broadcast_audio(data)
+                        await self._broadcast_audio(data, reply=True)
 
                 # Check for text/tool messages
                 if self.text_output_queue:
@@ -1192,6 +1551,10 @@ class WebSocketStreamer:
                             if isinstance(text_message, PipelineEvent):
                                 payload = text_message.model_dump()
                                 self._note_floor_event(payload)
+                                if payload.get("type") == "transcription_completed":
+                                    origin = client_hello.origin_for_turn()
+                                    if origin is not None:
+                                        payload["origin"] = {"name": origin["name"], "kind": origin["kind"]}
                                 self._transcript_buffer.feed(payload, time.time())
                                 await asyncio.gather(
                                     *[self._send_or_drop(client, json.dumps(payload)) for client in self.clients],
@@ -1199,6 +1562,11 @@ class WebSocketStreamer:
                                 )
                             elif isinstance(text_message, (PipelineControlMessage, bytes)):
                                 continue
+                            elif isinstance(text_message, dict):
+                                await asyncio.gather(
+                                    *[self._send_or_drop(client, json.dumps(text_message)) for client in self.clients],
+                                    return_exceptions=True,
+                                )
                     except Empty:
                         pass
 

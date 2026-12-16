@@ -52,6 +52,18 @@ _GEOCODE_URL = "https://nominatim.openstreetmap.org/reverse"
 
 _lock = Lock()
 _state: dict[str, Any] | None = None
+_client_states: dict[Any, dict[str, Any]] = {}
+_client_closed_at: dict[Any, float] = {}
+_PLACES_DISCONNECT_GRACE_S = 600.0
+
+
+def _prune_client_states_locked(now: float) -> None:
+    """Drop sender fixes whose disconnect grace period has elapsed."""
+    expired = [client_id for client_id, closed_at in _client_closed_at.items()
+               if now - closed_at > _PLACES_DISCONNECT_GRACE_S]
+    for client_id in expired:
+        _client_closed_at.pop(client_id, None)
+        _client_states.pop(client_id, None)
 
 # Geocode state, guarded by its own lock (never `_lock`, which guards `_state`
 # and is taken on the read path). Bounded because the cache key is coords
@@ -110,7 +122,7 @@ _VALIDATORS: dict[str, Callable[[Any], bool]] = {
 }
 
 
-def update(data: dict) -> bool:
+def update(data: dict, client_id: Any = None) -> bool:
     """Validate and store a phone-context update, merged onto whatever was
     already known (a partial update -- e.g. battery-only -- keeps the rest
     of the last-known state). Each field is independently optional; an
@@ -140,7 +152,73 @@ def update(data: dict) -> bool:
         merged.update(validated)
         merged["ts"] = time.time()
         _state = merged
+        _prune_client_states_locked(merged["ts"])
+        if client_id is not None:
+            per_client = dict(_client_states.get(client_id) or {})
+            per_client.update(validated)
+            per_client["ts"] = merged["ts"]
+            _client_states[client_id] = per_client
+            _client_closed_at.pop(client_id, None)
     return True
+
+
+def note_client_closed(client_id: Any) -> None:
+    """Start the short places-only grace period for a disconnected sender."""
+    if client_id is None:
+        return
+    with _lock:
+        _prune_client_states_locked(time.time())
+        if client_id in _client_states:
+            _client_closed_at[client_id] = time.time()
+
+
+def fix_for_places() -> tuple[float, float] | None:
+    """Return the newest phone fix whose sender is connected or within the
+    ten-minute disconnect grace. Legacy direct updates have the same grace
+    from their update timestamp. This deliberately does not change
+    :func:`location`, which remains a process-wide 30-minute ambient/weather
+    value.
+    """
+    if not _enabled():
+        return None
+    state = state_for_places()
+    if state is None:
+        return None
+    return (state["lat"], state["lon"])
+
+
+def state_for_places(origin_client_id: Any = None) -> dict[str, Any] | None:
+    """Return the eligible sender's full state for nearby answer wording."""
+    if not _enabled():
+        return None
+    now = time.time()
+    with _lock:
+        _prune_client_states_locked(now)
+        candidates = []
+        for sender_id, state in _client_states.items():
+            closed_at = _client_closed_at.get(sender_id)
+            if closed_at is None or now - closed_at <= _PLACES_DISCONNECT_GRACE_S:
+                candidates.append({**state, "client_id": sender_id})
+        if _state is not None and now - _state.get("ts", now) <= _PLACES_DISCONNECT_GRACE_S and not _client_states:
+            candidates.append({**_state, "client_id": "legacy"})
+        elif _state is not None and _state.get("ts", 0) > max(
+            (s.get("ts", 0) for s in _client_states.values()), default=0
+        ):
+            # Updates that omit client_id remain compatible and count for ten
+            # minutes, but cannot outlive a newer client-scoped fix.
+            if now - _state.get("ts", now) <= _PLACES_DISCONNECT_GRACE_S:
+                candidates.append({**_state, "client_id": "legacy"})
+        if not candidates:
+            return None
+        if origin_client_id is not None:
+            own = next((item for item in candidates if item.get("client_id") == origin_client_id), None)
+            if own is not None:
+                return dict(own)
+        state = max(candidates, key=lambda item: item.get("ts", 0))
+        lat, lon = state.get("lat"), state.get("lon")
+        if lat is None or lon is None:
+            return None
+        return dict(state)
 
 
 def _get_state() -> dict[str, Any] | None:
@@ -200,18 +278,35 @@ def _reverse_geocode(lat: float, lon: float) -> str:
     'latitude X, longitude Y' on any network/parse error -- never raises.
     """
     key = (round(lat, 3), round(lon, 3))
+    fallback = f"latitude {lat:.3f}, longitude {lon:.3f}"
+    db_path = os.environ.get("VOICE_PLACES_DB", "").strip()
+    if db_path:
+        try:
+            from . import places
+            place = places.locality_near(lat, lon)
+            if place:
+                with _geocode_lock:
+                    _geocode_cache[key] = place
+                    _geocode_cache.move_to_end(key)
+                    while len(_geocode_cache) > _GEOCODE_CACHE_MAX:
+                        _geocode_cache.popitem(last=False)
+                return place
+        except Exception as e:
+            logger.debug("phone_context: local reverse geocode failed: %r", e)
+        return fallback
     with _geocode_lock:
         if key in _geocode_cache:
             _geocode_cache.move_to_end(key)
             return _geocode_cache[key]
-    fallback = f"latitude {lat:.3f}, longitude {lon:.3f}"
+    if os.environ.get("VOICE_NOMINATIM_FALLBACK", "").strip().lower() != "on":
+        return fallback
     place = None
     try:
         import requests
 
         resp = requests.get(
             _GEOCODE_URL,
-            params={"format": "jsonv2", "lat": lat, "lon": lon},
+            params={"format": "jsonv2", "lat": key[0], "lon": key[1]},
             headers={"User-Agent": "patchbay"},
             timeout=_GEOCODE_TIMEOUT_S,
         )
@@ -248,6 +343,14 @@ def _place_nonblocking(lat: float, lon: float) -> str:
     Texas". Never raises, never waits.
     """
     key = (round(lat, 3), round(lon, 3))
+    if os.environ.get("VOICE_PLACES_DB", "").strip():
+        try:
+            from . import places
+            local = places.locality_near(lat, lon)
+            if local:
+                return local
+        except Exception as e:
+            logger.debug("phone_context: local reverse geocode failed: %r", e)
     schedule = False
     with _geocode_lock:
         if key in _geocode_cache:
@@ -292,24 +395,28 @@ def _local_time_str(tz_name: str | None) -> str | None:
         return None
 
 
-def ambient_line() -> str | None:
+def ambient_line(allow_location: bool = True) -> str | None:
     """One-line ambient context for the LLM request, or None when disabled
     or there's no fresh-enough location."""
     if not _enabled():
+        return None
+    state = _get_state() or {}
+    time_str = _local_time_str(state.get("tz"))
+    if not allow_location:
+        if time_str:
+            return f"The user's local time is {time_str} ({state['tz']})."
         return None
     loc = location()
     if loc is None:
         return None
     lat, lon = loc
     place = _place_nonblocking(lat, lon)
-    state = _get_state() or {}
-    time_str = _local_time_str(state.get("tz"))
     if time_str:
         return f"The user's approximate location is {place}; their local time is {time_str} ({state['tz']})."
     return f"The user's approximate location is {place}."
 
 
-def apply_ambient(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def apply_ambient(messages: list[dict[str, Any]], allow_location: bool = True) -> list[dict[str, Any]]:
     """Append (or merge into) the system message a line built from
     :func:`ambient_line`. Mirrors ``voice_rules.apply_system_rules``: never
     mutates the input list/dicts, returns ``messages`` unchanged (same
@@ -320,7 +427,7 @@ def apply_ambient(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     not hunt for stale ambient lines from earlier calls, so feeding it an
     already-ambient-stamped list after the location changed would keep
     both lines. Do not persist its output back into chat history."""
-    line = ambient_line()
+    line = ambient_line(allow_location)
     if not line:
         return messages
 

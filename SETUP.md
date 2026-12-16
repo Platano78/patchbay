@@ -23,7 +23,7 @@ access over HTTPS*) — read README's *Who can connect* before you do it.
 - An **OpenAI-compatible chat-completions LLM endpoint**, reachable from this
   box — local (llama.cpp, vLLM, Ollama, an LLM router) or remote. It does not
   matter which; you supply the URL in step 3.
-- No GPU is required. STT (`parakeet-tdt`) and TTS (`pocket`, the default)
+- No GPU is required. STT (`parakeet-tdt`) and TTS (`pocket`, selected with `--tts pocket`)
   both run CPU-only; a GPU only helps the LLM, which is a separate process
   you are pointing at, not something this repo runs for you. `setup.sh`
   installs the CPU build of torch; if you want a CUDA build anyway, swap it
@@ -61,7 +61,9 @@ paste-ready `brains.json` entry. Either way, step 3 is where it plugs in.
 ### What gets downloaded, and under which licence
 
 Decide here, before step 1. Nothing below is redistributed by this repo;
-each is fetched from its own source onto your machine.
+each is fetched from its own source onto your machine. (Patchbay's own code is
+MIT. The six files in `patches/` that replace framework files stay under the
+framework's Apache-2.0 and are marked as modified; see `NOTICE`.)
 
 | What | Approx. size | Licence | Where it lands | When |
 |---|---|---|---|---|
@@ -70,7 +72,7 @@ each is fetched from its own source onto your machine.
 | The framework's other Python dependencies | rest of the ~2.6 GB venv | various (per package) | the venv, plus `~/.cache/pip` | `./setup.sh` |
 | `nvidia/parakeet-tdt-0.6b-v3` (speech-to-text) | 2.4 GB | CC-BY-4.0 | `~/.cache/huggingface/hub` | first pipeline start |
 | `kyutai/pocket-tts-without-voice-cloning` (text-to-speech) | ~221 MB | CC-BY-4.0 | `~/.cache/huggingface/hub` | first pipeline start |
-| `snakers4/silero-vad` (voice activity detection) | ~36 MB | MIT | `~/.cache/torch/hub` | first pipeline start |
+| `snakers4/silero-vad` (voice activity detection) — this is the model **and its repository code**: the pipeline runs `torch.hub.load("snakers4/silero-vad", ..., trust_repo=True)` on a branch, not a pinned revision, so the code that runs is whatever that repository holds when the cache is first filled | ~36 MB | MIT | `~/.cache/torch/hub` | first pipeline start |
 | NLTK `punkt_tab` + `averaged_perceptron_tagger_eng` data | ~22 MB | per NLTK data package (not checked by us) | `~/nltk_data` | first pipeline start |
 
 Optional, only if you turn the feature on:
@@ -97,10 +99,17 @@ cd patchbay
 This clones `huggingface/speech-to-speech` pinned at the commit the patch
 pack was built against into `~/speech-to-speech-main`, creates a venv there,
 installs CPU torch, the framework, and its `pocket`/`websocket` extras (plus
-`kokoro` on Python below 3.13), applies the cockpit's patch pack on top, and
+`kokoro` on Python below 3.13) and the `icalendar` and `recurring-ical-events`
+packages (used only by the optional calendar tool, but installed unconditionally,
+so a failure there stops setup), applies the cockpit's patch pack on top, and
 copies `brains.json.example` to `brains.json` if you don't have one yet.
 
 Expected output: the last line printed is exactly `SETUP OK`.
+
+Custom location: `export INSTALL_DIR=/absolute/path` before `./setup.sh`, keep it
+exported, and read `~/speech-to-speech-main` as `$INSTALL_DIR` in every later
+command (the `.venv/bin/...` paths in steps 3-6 and the service units). `apply.sh`
+also honours a `DEST` environment variable, so keep that unset unless you mean it.
 
 What if it didn't say that: the script uses `set -euo pipefail`, so it
 stopped at the first failing command and printed that command's own error
@@ -148,7 +157,13 @@ exit code.
 What if a required check FAILs (exit code non-zero): the FAIL line names the
 reason and the fix inline — `run ./setup.sh first, or set INSTALL_DIR to
 where it lives` for a missing venv, `run: bash patches/apply.sh` for a patch
-pack that is missing or out of date. This command is read-only: it never
+pack that is missing or out of date. Before running that on an install you have
+modified, use the same `INSTALL_DIR` and `bash patches/apply.sh --dry-run` first:
+a real run overwrites the listed `OVERWRITE` files, including edits of your own.
+A `package-import` FAIL is not necessarily a missing patch (the check hides the
+underlying error): run `.venv/bin/python3 -c "import
+speech_to_speech.brain_control, speech_to_speech.connections.websocket_streamer"`
+from the install directory to see the traceback. This command is read-only: it never
 installs, clones, or writes anything, so loop on it freely.
 
 ## 3. Configure the brain
@@ -189,13 +204,24 @@ explicitly:
 See README's "Finding your local model server" for what it probes, the
 guards on `--cidr`, and `BRAIN_DISCOVERY_URLS` for a port it doesn't know.
 
-Edit `brains.json`: for at least one entry, set `base_url` to your LLM
-endpoint's `/v1` base, `model` to the model id it serves, and `available` to
-`true`. Only `local` ships `available: true` by default (Ollama's default
+Edit `brains.json`: make the entry you want the pipeline to start on the
+**first** entry whose `available` is `true`, set its `base_url` to your LLM
+endpoint's `/v1` base and `model` to the explicit model id it serves, and use
+the same URL and model id in step 4's command line (the pipeline starts on its
+command line; the registry's first available entry is only what the panel
+shows as active, and it decides what counts as "local" for the privacy
+rules below). Only `local` ships `available: true` by default (Ollama's default
 address); `local-alt` and `frontier` ship `available: false` — leave them
 that way unless you're using them. `local-alt` needs a real port for whatever
 you run there (see its `note`); `frontier` needs an `api_key_file` you likely
 don't have yet — safe to ignore both for a first run.
+
+The example marks the two local lanes with `"local": true`. Keep that field
+only on endpoints running under your control, and remove it from any endpoint
+outside your trust boundary (a hosted provider, a shared server): Patchbay's shared long-term
+memory is injected and its voice tools are enabled only for the active brain
+with this explicit flag. Unmarked and hosted brains do not receive memory.
+The cockpit's Memory panel provides reversible edits and an Undo action.
 
 `frontier`'s `api_key_file` points at a plain env-style file: one `VAR=value`
 line per key, `#` comments and blank lines ignored, `~` expands to your home
@@ -218,7 +244,10 @@ curl -sf -H "Authorization: Bearer $KEY" <your-base-url>/models
 ```
 
 If you already wrote a `brains.json`, `brain_lanes.py check` does this for
-every entry (it reads each entry's key itself): it validates each entry and
+every entry, including the ones marked `available: false` (it reads each
+entry's key itself, and an unfinished example entry such as `frontier` with its
+placeholder key file reports a failure and makes the command exit 1; delete
+the entries you do not use, or judge the line for your own entry): it validates each entry and
 probes its `/models`. Without `--brains-json` it reads `$BRAINS_JSON`, else
 `~/speech-to-speech/brains.json`, not the file in this repo, so name the file:
 
@@ -256,6 +285,16 @@ BRAINS_JSON=$PWD/brains.json \
   --model_name <your-model-name> \
   --responses_api_stream
 ```
+
+`--responses_api_api_key dummy` is for endpoints that accept any key (a local
+server). For a hosted endpoint that checks the key, the pipeline's own
+start-up request (the warm-up) would be rejected with `dummy`, and the registry's
+`api_key_file` is only used later, when you switch brains from the panel. Leave
+that flag out and give the pipeline the real key in its environment instead:
+`export OPENAI_API_KEY=...` (read from a mode-0600 file, not typed into a
+shared shell history) before the command, or `EnvironmentFile=` in a service.
+(That is how the OpenAI client library finds a key when none is passed; this
+route has not been run against a hosted provider here.)
 
 Watch the log for the port-bind line. The first start downloads ~2.7 GB of
 model weights, so expect 2-5 minutes with nothing cached; don't restart the
@@ -302,7 +341,10 @@ SMOKE OK
 ```
 
 The answer's wording and the byte count depend on your model; `SMOKE OK`
-and exit code `0` are the pass condition. Otherwise it prints one sentence
+and exit code `0` are the pass condition, and they prove the transport: a
+non-empty transcript, answer text and reply audio all arrived. They do not check
+that the transcript matches the question or that the answer says Paris, so read
+those two lines yourself, with no other client talking at the same time. Otherwise it prints one sentence
 naming what did not arrive — no connection, no transcript, no answer from
 the brain, no reply audio, or a connection that dropped mid-turn — and exits
 `1`. It changes no configuration,
@@ -332,10 +374,13 @@ INSTRUMENT SERVER":
   the LLM; see step 5.
 
 **Using the cockpit from another device** (phone, tablet, another computer)
-needs both processes bound beyond loopback (`--ws_host 0.0.0.0` on the
-pipeline, `--host 0.0.0.0` on `serve.py`) **and** HTTPS, because browsers
+needs HTTPS, because browsers
 only allow the microphone on `https://` or `http://localhost`. Read README's
-*Who can connect* first, then step 6's *Remote access over HTTPS*.
+*Who can connect* first, then step 6's *Remote access over HTTPS*. With a
+reverse proxy, keep both processes on loopback and expose only the authenticated
+HTTPS/WSS proxy. With direct LAN TLS, bind the processes to the intended LAN
+address (`--ws_host`, `--host`) and restrict who can reach the extra plaintext
+`ws` listener, which keeps running next to the TLS one.
 
 ## 5. Talk to it
 
@@ -395,11 +440,82 @@ terminal log for a TTS exception near startup.
 
 Each of these is independent; skip any you don't need.
 
+### Refresh nearby places maps
+
+**First import (before any refresh).** The local map does not exist until you
+build it once. The import downloads an OpenStreetMap extract from Geofabrik, so
+decide the region first: `us` is the whole United States (a multi-gigabyte
+download, plus several times that in temporary space under
+`~/.cache/patchbay-places`), while a US state slug such as `vermont` is far
+smaller. It needs `curl`, `md5sum`, `flock`, `python3` and `osmium` (Debian/Ubuntu:
+`sudo apt install osmium-tool`), and it refuses to start in the quiet windows
+described below. Ask the user before a large download. Then:
+
+```bash
+export VOICE_PLACES_DB="$HOME/.local/share/patchbay/places.sqlite"
+export VOICE_PLACES_REGION=vermont        # or us, or another Geofabrik US state slug
+bash scripts/places_import.sh "$VOICE_PLACES_REGION"
+```
+
+Without `VOICE_PLACES_DB` the script writes `./data/places.sqlite` in the
+current directory. Set the same `VOICE_PLACES_DB` (and region) in the pipeline's
+environment, and in the timer's service below. The data is OpenStreetMap data,
+© OpenStreetMap contributors, available under the Open Database Licence
+(ODbL): <https://www.openstreetmap.org/copyright>.
+
+When `VOICE_PLACES_DB` points to a local map, the cockpit settings panel shows
+its extract date and an **Update maps** button. An update builds a new SQLite
+file beside the current one and replaces it only after a successful import;
+the running service opens the new database on its next lookup.
+
+For an automatic monthly refresh, copy the example user units into
+`~/.config/systemd/user/`, then adjust the service's `WorkingDirectory`,
+`VOICE_PLACES_DB`, and script path to match this checkout:
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp examples/patchbay-places-refresh.{service,timer} ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now patchbay-places-refresh.timer
+systemctl --user list-timers patchbay-places-refresh.timer
+```
+
+The timer runs on the first Saturday of each month at 22:30 local time. It is
+not persistent, so a missed firing is skipped instead of replayed at boot.
+The service has a two-hour start limit, so this slot finishes by 00:30, ahead
+of the default 03:00 quiet window. The service runs with `Nice=10`, idle I/O,
+and batch CPU scheduling. Cockpit imports use `nice -n 10 ionice -c3` too.
+
+Imports refuse to start during quiet windows. The default is Monday-Friday
+08:00-17:30 and every day 03:00-03:20, using the machine's local clock. Set
+`VOICE_PLACES_QUIET_WINDOWS` in the service or cockpit environment to replace
+the list, for example `Daily@22:00-07:00`; use `off` to disable it. Entries
+are comma-separated `Daily@HH:MM-HH:MM`, weekday names, or day ranges such as
+`Mon-Fri@08:00-17:30`. Curl requests have a 30-minute cap and abort after 60
+seconds below 1 KiB/s; set `VOICE_PLACES_CURL_MAX_TIME`,
+`VOICE_PLACES_CURL_SPEED_LIMIT`, and `VOICE_PLACES_CURL_SPEED_TIME` to change
+those limits.
+
+The service uses `VOICE_PLACES_REGION` only when started through the cockpit;
+set the region in the unit's `ExecStart` argument for the scheduled run (the
+example unit passes `us`; change it to match your first import).
+
 ### Run as systemd services
 
 Install these only if you want the pipeline to start by itself; the foreground
 run in step 4 is a complete setup. `systemctl enable --now` below starts both
 services immediately and again at every boot.
+
+**Before you install:** stop the foreground pipeline and `serve.py` from steps
+4-5 (the units use the same ports, so a still-running foreground process makes
+the service fail to bind), and check that you are not about to overwrite a unit
+you customised: for system units run `systemctl cat patchbay voice-webclient`;
+for user units run `systemctl --user cat patchbay voice-webclient` and check
+that `~/.config/systemd/user/patchbay.service` and `voice-webclient.service`
+do not exist. Stop if either exists until its owner approves replacing it (the
+commands below overwrite those files). After rendering, read the `ExecStart=` lines of the
+files you wrote and confirm the bind address is the one you want **before**
+`enable --now`; then repeat the smoke check from step 4.
 
 Keeps the pipeline and webclient running across reboots and crashes. Both
 templates bind **every interface** (`--ws_host 0.0.0.0` in the pipeline
@@ -443,9 +559,27 @@ sed \
   -e "s|\${HTTP_PORT}|8770|g" \
   systemd/voice-webclient.service.template | sudo tee /etc/systemd/system/voice-webclient.service
 
+```
+
+Read both `ExecStart=` lines in `/etc/systemd/system/` first; only when the bind
+address is what you want, activate:
+
+```bash
 sudo systemctl daemon-reload
 sudo systemctl enable --now patchbay voice-webclient
 ```
+
+For a hosted endpoint that checks the key, the rendered pipeline unit still
+carries `--responses_api_api_key dummy`, which that endpoint rejects. Before
+activating, remove it and enable the commented `EnvironmentFile=` line, pointing
+at a mode-0600 file that holds `OPENAI_API_KEY=...`:
+
+```bash
+sudo sed -i -e 's| --responses_api_api_key dummy||' -e 's|^# EnvironmentFile=|EnvironmentFile=|' /etc/systemd/system/patchbay.service
+# user units: the same sed without sudo, on ~/.config/systemd/user/patchbay.service
+```
+
+Check both changes in the file before enabling either service.
 
 Verify: `systemctl is-active patchbay voice-webclient` prints `active`
 twice.
@@ -483,12 +617,25 @@ sed \
 
 grep -H '^User=\|^WantedBy=\|\${' ~/.config/systemd/user/patchbay.service ~/.config/systemd/user/voice-webclient.service
 
+```
+
+The grep above only catches substitution problems. Print the bind addresses
+separately and require `127.0.0.1` in both unless the user explicitly approved
+network access (for system units read `/etc/systemd/system/` instead):
+
+```bash
+grep -H '^ExecStart=' ~/.config/systemd/user/patchbay.service ~/.config/systemd/user/voice-webclient.service
+```
+
+Only when both show the address you want, activate them:
+
+```bash
 systemctl --user daemon-reload
 systemctl --user enable --now patchbay voice-webclient
 loginctl enable-linger "$USER"
 ```
 
-The `grep` must print only the two `WantedBy=default.target` lines — any
+The first `grep` must print only the two `WantedBy=default.target` lines — any
 `User=` line or leftover `${...}` means a substitution missed. Without
 `loginctl enable-linger`, your user services stop when you log out and
 don't start at boot. Verify: `systemctl --user is-active patchbay
@@ -500,15 +647,15 @@ read that as `systemctl --user ...`.
 
 ### Wake word
 
-Hands-free "hey jarvis" activation instead of push-to-talk. Install the
-detector into the venv, then restart the pipeline:
+Hands-free "hey jarvis" activation instead of push-to-talk. **Licence first:**
+openWakeWord's code is Apache-2.0, but its **pre-trained models, including
+`hey_jarvis`, are CC BY-NC-SA 4.0 — non-commercial use only**, and on some Python
+versions the wheel itself carries them (see below). Install nothing until that
+suits your use. Then install the detector into the venv and restart the pipeline:
 
 ```bash
 ~/speech-to-speech-main/.venv/bin/pip install openwakeword onnxruntime
 ```
-
-openWakeWord's code is Apache-2.0, but its **pre-trained models, including
-`hey_jarvis`, are CC BY-NC-SA 4.0 — non-commercial use only**.
 
 Which openwakeword you get depends on the Python version (checked with
 `pip download` on Linux x86_64, 2026-11): on Python 3.10 and 3.11 pip installs
@@ -522,7 +669,7 @@ On Python 3.12 and newer, 0.5 and later need `tflite-runtime`, which has no
 wheel there, so pip falls back to 0.4.0. That version bundles the models
 (`hey_jarvis` and three others) inside the wheel: there is no download step,
 and the download command above fails with `AttributeError` — skip it.
-`pip list | grep -i openwakeword` shows which one you have.
+`~/speech-to-speech-main/.venv/bin/pip list | grep -i openwakeword` shows which one you have.
 
 Turn it on from the settings panel's "Wake word" checkbox, or set
 `VOICE_WAKE_WORD=1` in the unit's `Environment=` (or export it before a
@@ -545,11 +692,15 @@ word stays off: ...` warning in the pipeline log.
 
 Location/timezone/battery ambient info: opt-in per browser via the settings
 panel's "Phone context" toggle — no server config needed. Before turning it
-on: the voice server sends the coordinates to OpenStreetMap's Nominatim
-(`https://nominatim.openstreetmap.org/reverse`) to get a place name, to
-Open-Meteo when you ask for the weather without naming a place, and the
-resolved place and local time go into every request to the active brain,
-remote ones included (README *Phone context*).
+on: the browser sends its coordinates, accuracy, timezone and battery state to
+your voice server. With a local map (`VOICE_PLACES_DB`) the place name is looked
+up offline; without one, the server shows bare coordinates unless you set
+`VOICE_NOMINATIM_FALLBACK=on`, which sends coordinates rounded to three decimals
+to OpenStreetMap's Nominatim. Open-Meteo receives coordinates rounded to two
+decimals when you ask for the weather without naming a place. A brain marked
+`"local": true` may receive the place name or rounded coordinates; a brain
+without that flag still receives your local time and timezone, and a fallback
+brain can receive more (README *Phone context*, SECURITY.md).
 
 Verify: after the browser's location prompt, the toggle stays on and the
 line under it reads `sharing location & phone state` (denying the prompt
@@ -572,13 +723,15 @@ have the right to (README *Custom voices*).
 Mic access from a non-localhost device: see `patches/README.md` "Remote
 access / HTTPS" — it is a full runbook of its own (certificate,
 `VOICE_WS_CERTFILE`/`VOICE_WS_KEYFILE`, matching client port). Both
-processes must also be bound beyond loopback (step 4). Verify per that doc's
+processes must also be bound beyond loopback (step 4) only for direct TLS; a
+reverse proxy forwarding to loopback does not need that. Verify per that doc's
 own steps.
 
 ### Optional integrations
 
-`HERMES_*`, `QMD_*`, `GENESIS_*`, `FAULKNER_*` env vars: every one of these
-is probed once at pipeline startup and dropped if nothing answers — the core
+`HERMES_*`, `QMD_*`, `GENESIS_*`, `FAULKNER_*` env vars: the service each one
+names (for the agent lane, its MCP endpoint) is probed at pipeline startup, and
+again when tools are reloaded from the panel, and its tools are left out if nothing answers — the core
 voice agent (LLM brain + STT + TTS) works with none of them set. Only set
 these if you're running the corresponding service; see `README.md`'s
 *Optional integrations* table for what each does. The systemd unit template
@@ -591,5 +744,7 @@ plus four MCP tools — that *any* background agent can implement, not a
 maintainer-only service. See [`docs/agent-lane.md`](docs/agent-lane.md) for
 the full spec and run
 [`examples/agent-lane/verify_contract.py`](examples/agent-lane/verify_contract.py)
-(stdlib-only) against your own shim to check it matches the contract before
-wiring it into a running pipeline.
+(stdlib-only) to check a server matches the contract before wiring it into a
+running pipeline. That checker is write-capable (it submits a test task and
+sends a test message), so run it against the bundled reference server or a
+server and test chat you are cleared to use, not a production agent.

@@ -18,13 +18,19 @@ the rest.
 
 from __future__ import annotations
 
+import logging
+import os
+os.environ["VOICE_AGENT_NAMES"] = "Scout,Hermes"
+
+
 import sys
 import time
 import types
 
 import pytest
 
-from patches import phone_context
+from patches import client_status, phone_context
+from patches.memory_store import MemoryStore
 
 
 def _install_voice_tools_stub():
@@ -34,11 +40,98 @@ def _install_voice_tools_stub():
         sys.modules["speech_to_speech"] = pkg
     sys.modules["speech_to_speech.phone_context"] = phone_context
     pkg.phone_context = phone_context
+    sys.modules["speech_to_speech.client_status"] = client_status
+    pkg.client_status = client_status
 
 
 _install_voice_tools_stub()
 
+
+@pytest.fixture
+def _restore_framework_stubs():
+    before = {name: module for name, module in sys.modules.items()
+              if name == "speech_to_speech" or name.startswith("speech_to_speech.")}
+    yield
+    for name in [name for name in sys.modules
+                 if name == "speech_to_speech" or name.startswith("speech_to_speech.")]:
+        sys.modules.pop(name, None)
+    sys.modules.update(before)
+
 from patches import voice_tools as vt  # noqa: E402
+
+
+def test_delegation_uses_only_the_exact_typed_turn_utterance(monkeypatch):
+    monkeypatch.setattr(vt, "_USER_UTTERANCE_TEXT", {})
+    monkeypatch.setattr(vt, "_USER_UTTERANCES", 0)
+    vt.note_user_utterance("previous spoken request", "turn_old", 0)
+    token = vt._ACTIVITY_TURN_CONTEXT.set(("turn_new", 0))
+    try:
+        result = vt.execute_for_turn("delegate_to_hermes", {"task": "new typed request"}, "turn_new", 0)
+    finally:
+        vt._ACTIVITY_TURN_CONTEXT.reset(token)
+    assert "original words" in result
+
+
+def test_recall_includes_all_active_core_memories_without_keyword_overlap(tmp_path):
+    with MemoryStore(tmp_path / "memory.sqlite") as store:
+        store.add("The owner is a big New York Knicks fan and also roots for the Mets and the New York Giants", "core", "said")
+        store.add("The owner enjoys jazz", "core", "said")
+        store.add("The owner has a dentist appointment Tuesday", "fact", "said")
+        vt.configure_memory(store)
+        answer = vt._memory_recall("You know what my favorite teams are?")
+        assert "Knicks" in answer and "Mets" in answer and "Giants" in answer
+        assert "enjoys jazz" in answer
+    vt.configure_memory(None)
+
+
+def test_memory_tool_refresh_preserves_confirm_state_and_skips_probes(monkeypatch):
+    sentinel = ("confirm_action", "door")
+    monkeypatch.setattr(vt, "_CONFIRM_CONFIRMED", sentinel)
+    monkeypatch.setattr(vt, "_MEMORY_DB", object())
+    monkeypatch.setattr(vt, "_probe", lambda *a, **k: (_ for _ in ()).throw(AssertionError("probe called")))
+    monkeypatch.setattr(vt, "_probe_health", lambda *a, **k: (_ for _ in ()).throw(AssertionError("probe called")))
+    current = [{"type": "function", "name": "web_search"}]
+    refreshed = vt.refresh_memory_tool_defs(current)
+    names = [item["name"] for item in refreshed]
+    assert names == ["web_search", "remember", "forget", "recall", "undo_memory"]
+    assert vt._CONFIRM_CONFIRMED == sentinel
+
+
+def test_brain_switch_refreshes_nearby_tool_in_both_directions(tmp_path, monkeypatch, _restore_framework_stubs):
+    import patches.test_stream_watchdog  # noqa: F401
+    import patches.test_brain_control as brain_tests
+    from patches import brain_control
+
+    db_path = tmp_path / "places.sqlite"
+    db_path.write_text("present")
+    monkeypatch.setenv("VOICE_PLACES_DB", str(db_path))
+    monkeypatch.setenv("VOICE_TOOLS", "nearby")
+    monkeypatch.setattr(vt, "_probe", lambda *args, **kwargs: False)
+    monkeypatch.setattr(vt, "_probe_health", lambda *args, **kwargs: False)
+    monkeypatch.setattr(vt, "_MEMORY_DB", None)
+    monkeypatch.setattr(brain_control, "voice_tools", vt)
+    brains = {
+        "desk": {"available": True, "local": True},
+        "hosted": {"available": True, "local": False},
+    }
+    bc = brain_tests._make_brain_control(
+        tmp_path, runtime_config=brain_tests._FakeRuntimeConfig(), brains=brains
+    )
+    vt.set_voice_controller(bc)
+    bc.runtime_config.session.tools = vt.get_tool_defs()
+    bc.tools_armed_names = [tool["name"] for tool in bc.runtime_config.session.tools]
+    bc.tools_armed = len(bc.tools_armed_names)
+    monkeypatch.setattr(bc, "_set_brain", lambda name: setattr(bc, "active_brain", name) or (True, ""))
+
+    bc._config_set({"brain": "hosted"})
+    assert "nearby" not in [tool["name"] for tool in bc.runtime_config.session.tools]
+    assert "nearby" not in bc.tools_armed_names
+    assert "nearby" not in vt._ARMED_NAMES
+
+    bc._config_set({"brain": "desk"})
+    assert "nearby" in [tool["name"] for tool in bc.runtime_config.session.tools]
+    assert "nearby" in bc.tools_armed_names
+    assert "nearby" in vt._ARMED_NAMES
 
 
 # ── helpers ──────────────────────────────────────────────────────────────
@@ -130,6 +223,11 @@ def _isolate(monkeypatch):
     monkeypatch.setattr(vt, "_GENESIS_ARMED", False)
     monkeypatch.setattr(vt, "_GENESIS_URL", "")
     monkeypatch.setattr(vt, "_ARMED_NAMES", set())
+    monkeypatch.setattr(vt, "_KNOWLEDGE_COLLECTIONS", [], raising=False)
+    monkeypatch.setattr(vt, "_KNOWLEDGE_EXCLUDE", [], raising=False)
+    monkeypatch.setattr(vt, "_ALL_COLLECTIONS", None, raising=False)
+    monkeypatch.setattr(vt, "_COLLECTIONS_NOTES_LOGGED", set(), raising=False)
+    monkeypatch.setenv("VOICE_KNOWLEDGE_NAMES", "off")  # never read the host's real names file
     yield
 
 
@@ -169,33 +267,69 @@ def test_knowledge_lookup_returns_document_content_not_titles():
     assert out != "Echo gate in knowledge-base/notes.md"
 
 
-def test_knowledge_lookup_fetches_content_windowed_around_the_hit_line():
+def _doc(n, marks=None):
+    """An n-line document; `marks` maps 1-based line numbers to text."""
+    marks = marks or {}
+    return "\n".join(marks.get(i, f"filler row {i}") for i in range(1, n + 1))
+
+
+def test_excerpt_falls_back_to_the_hit_line_when_no_term_occurs():
     router = _Router({
         "query": _qmd_query_result([_hit("kb/a.md", "A", line=100)]),
-        "get": _qmd_get_result("windowed body text"),
+        "get": _qmd_get_result(_doc(200, {100: "LINE-100-MARK", 94: "SIX-BEFORE"})),
     })
     vt._mcp_call = router
 
-    vt._run_knowledge_lookup("anything")
+    lane = vt._qmd_lane("anything")
 
     get_call = next(c for c in router.calls if c["tool"] == "get")
     assert get_call["args"]["file"] == "kb/a.md"
-    assert get_call["args"]["fromLine"] == 100 - vt._GET_LINES_BEFORE
-    assert get_call["args"]["maxLines"] == vt._GET_MAX_LINES
+    assert get_call["args"]["maxLines"] == vt._GET_FETCH_LINES == 4000
     # lineNumbers must be off or every line arrives prefixed "100: ".
     assert get_call["args"]["lineNumbers"] is False
+    assert "SIX-BEFORE" in lane[0], "fallback keeps the old start: hit line - 6"
+    assert "LINE-100-MARK" in lane[0]
 
 
 def test_hit_line_near_start_of_file_clamps_to_line_one():
-    router = _Router({
+    vt._mcp_call = _Router({
         "query": _qmd_query_result([_hit("kb/a.md", "A", line=2)]),
-        "get": _qmd_get_result("body"),
+        "get": _qmd_get_result("first line\nsecond line"),
     })
-    vt._mcp_call = router
+    assert "first line" in vt._qmd_lane("q")[0]
 
-    vt._run_knowledge_lookup("q")
 
-    assert next(c for c in router.calls if c["tool"] == "get")["args"]["fromLine"] == 1
+def test_excerpt_window_picks_the_phrase_over_qmds_line():
+    # QMD's line (665) is a vector chunk about something else; the phrase
+    # sits at line 1 and 3 lines of topic text follow it.
+    body = _doc(700, {1: "The echo gate drops audio", 2: "echo gate threshold detail", 665: "unrelated vector chunk"})
+    vt._mcp_call = _Router({
+        "query": _qmd_query_result([_hit("kb/a.md", "A", line=665)]),
+        "get": _qmd_get_result(body),
+    })
+
+    out = vt._qmd_lane("how does the echo gate work")[0]
+
+    assert "echo gate drops audio" in out
+    assert "unrelated vector chunk" not in out
+
+
+def test_excerpt_window_picks_the_densest_window_in_a_long_document():
+    marks = {3000: "echo gate once", 3500: "the echo gate", 3501: "echo gate again", 3502: "echo gate third"}
+    vt._mcp_call = _Router({
+        "query": _qmd_query_result([_hit("kb/a.md", "A", line=5)]),
+        "get": _qmd_get_result(_doc(3600, marks)),
+    })
+    out = vt._qmd_lane("echo gate")[0]
+    assert "echo gate third" in out and "echo gate once" not in out
+
+
+def test_excerpt_start_helper():
+    lines = [f"row {i}" for i in range(50)]
+    lines[30] = "alpha beta here"
+    assert vt._excerpt_start(lines, "alpha beta", {"alpha", "beta"}) == 30 - vt._WINDOW_LEAD
+    assert vt._excerpt_start(lines, "zzz", {"zzz"}) is None
+    assert vt._excerpt_start([], "x", set()) is None
 
 
 def test_mcp_text_reads_resource_block_and_text_block():
@@ -208,7 +342,7 @@ def test_mcp_text_reads_resource_block_and_text_block():
 
 # ── collection filtering ─────────────────────────────────────────────────
 
-def test_query_is_filtered_to_the_users_own_collections():
+def test_query_has_no_collections_filter_by_default():
     router = _Router({
         "query": _qmd_query_result([_hit("kb/a.md", "A")]),
         "get": _qmd_get_result("body"),
@@ -218,11 +352,150 @@ def test_query_is_filtered_to_the_users_own_collections():
     vt._run_knowledge_lookup("q")
 
     first_query = next(c for c in router.calls if c["tool"] == "query")
-    assert first_query["args"]["collections"] == vt._KNOWLEDGE_COLLECTIONS
-    # skills/agents/security are tooling docs, not the user's notes -- a live
-    # query for "echo gate" ranked a pre-commit SKILL.md first at score 1.0.
-    for noisy in ("skills", "agents", "security"):
-        assert noisy not in vt._KNOWLEDGE_COLLECTIONS
+    assert "collections" not in first_query["args"]
+    assert vt._KNOWLEDGE_COLLECTIONS == []
+
+
+def test_collections_env_override_is_honoured(monkeypatch):
+    monkeypatch.setenv("VOICE_KNOWLEDGE_COLLECTIONS", " notes , specs,, ")
+    assert vt._knowledge_collections_from_env() == ["notes", "specs"]
+    monkeypatch.setenv("VOICE_KNOWLEDGE_COLLECTIONS", "  ")
+    assert vt._knowledge_collections_from_env() == []
+    monkeypatch.delenv("VOICE_KNOWLEDGE_COLLECTIONS")
+    assert vt._knowledge_collections_from_env() == []
+
+    router = _Router({"query": _qmd_query_result([_hit("kb/a.md", "A")]), "get": _qmd_get_result("body")})
+    vt._mcp_call = router
+    monkeypatch.setattr(vt, "_KNOWLEDGE_COLLECTIONS", ["notes", "specs"])
+    vt._qmd_lane("q")
+    assert next(c for c in router.calls if c["tool"] == "query")["args"]["collections"] == ["notes", "specs"]
+
+
+def _status_result(*names):
+    return {"structuredContent": {"collections": [{"name": n} for n in names]}}
+
+
+def _exclude_router(*names, status=None):
+    return _Router({
+        "status": _status_result(*names) if status is None else status,
+        "query": _qmd_query_result([_hit("kb/a.md", "A")]),
+        "get": _qmd_get_result("body"),
+    })
+
+
+def _query_collections(router):
+    return [c["args"].get("collections") for c in router.calls if c["tool"] == "query"]
+
+
+def test_exclude_env_parsing(monkeypatch):
+    monkeypatch.setenv("VOICE_KNOWLEDGE_EXCLUDE", " alpha , beta,, ")
+    assert vt._knowledge_exclude_from_env() == ["alpha", "beta"]
+    monkeypatch.delenv("VOICE_KNOWLEDGE_EXCLUDE")
+    assert vt._knowledge_exclude_from_env() == []
+
+
+def test_exclude_subtracts_from_status_listing(monkeypatch):
+    monkeypatch.setattr(vt, "_KNOWLEDGE_EXCLUDE", ["templates", "games"])
+    router = _exclude_router("notes", "templates", "specs", "games")
+    vt._mcp_call = router
+    vt._run_knowledge_lookup("q")
+    assert _query_collections(router)[0] == ["notes", "specs"]
+
+
+def test_include_wins_over_exclude(monkeypatch, caplog):
+    monkeypatch.setattr(vt, "_KNOWLEDGE_COLLECTIONS", ["notes"])
+    monkeypatch.setattr(vt, "_KNOWLEDGE_EXCLUDE", ["notes"])
+    router = _exclude_router("notes", "specs")
+    vt._mcp_call = router
+    with caplog.at_level(logging.INFO):
+        vt._run_knowledge_lookup("q")
+        vt._run_knowledge_lookup("q2")
+    assert _query_collections(router)[0] == ["notes"]
+    assert not [c for c in router.calls if c["tool"] == "status"]
+    both = [r for r in caplog.records if "VOICE_KNOWLEDGE_EXCLUDE" in r.getMessage()]
+    assert len(both) == 1 and both[0].levelno == logging.INFO
+
+
+@pytest.mark.parametrize("status", [{}, {"structuredContent": {"collections": []}}])
+def test_status_failure_means_no_filter_and_one_warning(monkeypatch, caplog, status):
+    monkeypatch.setattr(vt, "_KNOWLEDGE_EXCLUDE", ["games"])
+    router = _exclude_router(status=status)
+    vt._mcp_call = router
+    with caplog.at_level(logging.INFO):
+        out = vt._run_knowledge_lookup("q")
+        vt._run_knowledge_lookup("q2")
+    assert out
+    assert all("collections" not in c["args"] for c in router.calls if c["tool"] == "query")
+    warns = [r for r in caplog.records if r.levelno == logging.WARNING and "VOICE_KNOWLEDGE_EXCLUDE" in r.getMessage()]
+    assert len(warns) == 1
+
+
+def test_listing_is_fetched_once_across_lookups(monkeypatch):
+    monkeypatch.setattr(vt, "_KNOWLEDGE_EXCLUDE", ["games"])
+    router = _exclude_router("notes", "games")
+    vt._mcp_call = router
+    vt._run_knowledge_lookup("q")
+    vt._run_knowledge_lookup("q2")
+    assert len([c for c in router.calls if c["tool"] == "status"]) == 1
+    assert _query_collections(router) == [["notes"], ["notes"]]
+
+
+def test_unknown_excluded_names_are_ignored_and_logged_once(monkeypatch, caplog):
+    monkeypatch.setattr(vt, "_KNOWLEDGE_EXCLUDE", ["games", "nonesuch"])
+    router = _exclude_router("notes", "games")
+    vt._mcp_call = router
+    with caplog.at_level(logging.INFO):
+        vt._run_knowledge_lookup("q")
+        vt._run_knowledge_lookup("q2")
+    assert _query_collections(router)[0] == ["notes"]
+    unknown = [r for r in caplog.records if "nonesuch" in r.getMessage()]
+    assert len(unknown) == 1
+
+
+def test_exclude_everything_falls_back_to_no_filter(monkeypatch):
+    monkeypatch.setattr(vt, "_KNOWLEDGE_EXCLUDE", ["games"])
+    router = _exclude_router("games")
+    vt._mcp_call = router
+    vt._run_knowledge_lookup("q")
+    assert _query_collections(router)[0] is None
+
+
+@pytest.mark.parametrize("query,phrase", [
+    ("how does the echo gate work", "echo gate"),
+    ("What is the Zephyr?", "Zephyr"),
+    ("reminders and glance cards", "reminders and glance cards"),
+    ("tell me about the -gate", "gate"),
+    ("C++ -redis", "C redis"),
+    ("a so-called gadget", "so-called gadget"),
+    ('say "voice cloning" please', "voice cloning"),
+    ("what is the", ""),
+    ("", ""),
+])
+def test_query_phrase_tokenises_and_trims_edges(query, phrase):
+    assert vt._query_phrase(query) == phrase
+
+
+def _qmd_searches(query):
+    router = _Router({"query": _qmd_query_result([])})
+    vt._mcp_call = router
+    vt._qmd_query(query, None)
+    return router.calls[0]["args"]["searches"]
+
+
+def test_search_payload_is_quoted_phrase_lex_plus_original_query_vec():
+    assert _qmd_searches("how does the echo gate work") == [
+        {"type": "lex", "query": '"echo gate"'},
+        {"type": "vec", "query": "how does the echo gate work"},
+    ]
+
+
+def test_all_stopword_query_is_vec_only():
+    assert _qmd_searches("what is the") == [{"type": "vec", "query": "what is the"}]
+
+
+def test_a_leading_dash_never_reaches_qmd_lex():
+    searches = _qmd_searches("the -gate")
+    assert searches[0] == {"type": "lex", "query": '"gate"'}
 
 
 def test_rerank_stays_off_and_intent_is_always_sent():
@@ -240,24 +513,36 @@ def test_rerank_stays_off_and_intent_is_always_sent():
     assert args["intent"]
     # lex catches exact terms, vec catches misheard/approximate phrasing.
     assert [s["type"] for s in args["searches"]] == ["lex", "vec"]
+    assert args["searches"][0]["query"] == '"q"'
 
 
-def test_empty_filtered_result_retries_across_all_collections():
-    calls = {"n": 0}
+def test_zero_results_retries_with_unquoted_lex():
+    seen = []
 
     def query(args):
-        calls["n"] += 1
-        # First (filtered) call finds nothing; the unfiltered retry finds one.
-        if "collections" in args:
+        seen.append(args["searches"])
+        if len(seen) == 1:
             return _qmd_query_result([])
-        return _qmd_query_result([_hit("skills/x/SKILL.md", "X")])
+        return _qmd_query_result([_hit("kb/x.md", "X")])
 
     vt._mcp_call = _Router({"query": query, "get": _qmd_get_result("wide body")})
 
     out = vt._run_knowledge_lookup("q")
 
-    assert calls["n"] == 2, "must retry unfiltered rather than giving up"
+    assert len(seen) == 2, "must retry rather than giving up"
+    assert seen[0][0] == {"type": "lex", "query": '"q"'}
+    assert seen[1][0] == {"type": "lex", "query": "q"}
+    assert seen[1][1] == {"type": "vec", "query": "q"}
     assert "wide body" in out
+
+
+def test_nonsense_query_ends_in_no_knowledge_through_the_floor():
+    vt._mcp_call = _Router({
+        "query": _qmd_query_result([_hit("kb/a.md", "A")]),
+        "get": _qmd_get_result("a note about something else entirely"),
+    })
+    out = vt._run_knowledge_lookup("zzzqqq nonexistent topic")
+    assert out == vt._no_knowledge("zzzqqq nonexistent topic")
 
 
 def test_no_results_anywhere_reports_nothing_found():
@@ -267,8 +552,10 @@ def test_no_results_anywhere_reports_nothing_found():
 
 # ── merge + source labelling ─────────────────────────────────────────────
 
-def test_merged_output_labels_each_source_distinctly(monkeypatch):
-    _arm_genesis(monkeypatch, _genesis_payload("we talked it through"))
+def test_knowledge_lookup_is_notes_only_and_never_calls_genesis(monkeypatch):
+    # Was test_merged_output_labels_each_source_distinctly: knowledge_lookup no
+    # longer merges Genesis (conversation_lookup owns that lane).
+    fake = _arm_genesis(monkeypatch, _genesis_payload("we talked it through"))
     vt._mcp_call = _Router({
         "query": _qmd_query_result([_hit("kb/a.md", "Echo gate")]),
         "get": _qmd_get_result("note body here"),
@@ -277,14 +564,15 @@ def test_merged_output_labels_each_source_distinctly(monkeypatch):
     out = vt._run_knowledge_lookup("echo gate")
 
     assert "From your notes (Echo gate): note body here" in out
-    assert "From a past conversation: we talked it through" in out
+    assert "we talked it through" not in out
+    assert fake.posts == []
 
 
 def test_genesis_posts_query_and_limit_to_the_search_endpoint(monkeypatch):
     fake = _arm_genesis(monkeypatch, _genesis_payload("body"))
     vt._mcp_call = _Router({"query": _qmd_query_result([])})
 
-    vt._run_knowledge_lookup("wakeword gate")
+    vt._run_conversation_lookup("wakeword gate")
 
     assert fake.posts[0]["url"] == "http://localhost:8080/search"
     assert fake.posts[0]["json"] == {"query": "wakeword gate", "limit": vt._KNOWLEDGE_CONVOS}
@@ -339,7 +627,8 @@ def test_genesis_not_consulted_when_unarmed(monkeypatch):
     assert "leak" not in out
 
 
-def test_qmd_failure_still_returns_genesis_results(monkeypatch):
+def test_qmd_failure_does_not_touch_conversation_lookup(monkeypatch):
+    # Was test_qmd_failure_still_returns_genesis_results (merged fan-out).
     _arm_genesis(monkeypatch, _genesis_payload("conversation body"))
 
     def explode(args):
@@ -347,12 +636,12 @@ def test_qmd_failure_still_returns_genesis_results(monkeypatch):
 
     vt._mcp_call = _Router({"query": explode})
 
-    assert "conversation body" in vt._run_knowledge_lookup("q")
+    assert "conversation body" in vt._run_conversation_lookup("conversation")
 
 
-def test_a_hung_lane_does_not_cost_the_other_lane_its_results(monkeypatch):
-    """The fan-out shares one wall clock, so a wedged Genesis must not eat the
-    whole tool deadline -- QMD's results still come back."""
+def test_a_hung_genesis_cannot_stall_either_tool(monkeypatch):
+    """A wedged Genesis must not eat the tool deadline: knowledge_lookup never
+    waits on it, conversation_lookup gives up at the fan-out budget."""
     def hang(url, body):
         time.sleep(5)
         return _FakeResponse(_genesis_payload("too late"))
@@ -370,7 +659,13 @@ def test_a_hung_lane_does_not_cost_the_other_lane_its_results(monkeypatch):
     elapsed = time.monotonic() - started
 
     assert "fast qmd body" in out
-    assert elapsed < 2.0, f"fan-out did not honour its budget ({elapsed:.1f}s)"
+    assert elapsed < 2.0, f"knowledge_lookup waited on Genesis ({elapsed:.1f}s)"
+
+    started = time.monotonic()
+    out = vt._run_conversation_lookup("q")
+    elapsed = time.monotonic() - started
+    assert out == vt._CONVERSATION_MISS
+    assert elapsed < 2.0, f"conversation_lookup did not honour its budget ({elapsed:.1f}s)"
 
 
 # ── arming ───────────────────────────────────────────────────────────────
@@ -395,6 +690,48 @@ def test_genesis_lane_disarms_when_container_is_down(monkeypatch):
     _stub_arming(monkeypatch, False)
     vt.get_tool_defs()
     assert vt._GENESIS_ARMED is False
+
+
+def test_genesis_url_env_parsing(monkeypatch):
+    monkeypatch.delenv("GENESIS_API_URL", raising=False)
+    assert vt._genesis_url_from_env() == "http://localhost:8080"
+    monkeypatch.setenv("GENESIS_API_URL", "   ")
+    assert vt._genesis_url_from_env() == "http://localhost:8080"
+    monkeypatch.setenv("GENESIS_API_URL", "http://h:9/")
+    assert vt._genesis_url_from_env() == "http://h:9"
+    for v in ("off", "OFF", "  Off "):
+        monkeypatch.setenv("GENESIS_API_URL", v)
+        assert vt._genesis_url_from_env() == ""
+
+
+def test_genesis_off_skips_probe_and_stays_disarmed(monkeypatch):
+    monkeypatch.setenv("GENESIS_API_URL", "off")
+    monkeypatch.delenv("VOICE_TOOLS", raising=False)
+    monkeypatch.setattr(vt, "_GENESIS_URL", vt._genesis_url_from_env())
+    probed = []
+    monkeypatch.setattr(vt, "_probe", lambda url, payload: False)
+    monkeypatch.setattr(vt, "_probe_health", lambda url: probed.append(url) or True)
+    vt.get_tool_defs()
+    assert vt._GENESIS_ARMED is False
+    assert "" not in probed and not any("8080" in u for u in probed)
+
+
+def test_genesis_off_knowledge_lookup_answers_from_qmd_alone(monkeypatch):
+    monkeypatch.setenv("GENESIS_API_URL", "off")
+    fake = _arm_genesis(monkeypatch, _genesis_payload("The owner is staying at the Lakeside Inn."))
+    monkeypatch.setattr(vt, "_GENESIS_URL", vt._genesis_url_from_env())
+    vt._mcp_call = _Router({
+        "query": _qmd_query_result([_hit("kb/a.md", "A")]),
+        "get": _qmd_get_result("qmd hit body"),
+    })
+    vt._mcp_call = _Router({
+        "query": _qmd_query_result([_hit("kb/a.md", "A")]),
+        "get": _qmd_get_result("qmd hit body about the owner staying"),
+    })
+    out = vt._run_knowledge_lookup("where is the owner staying")
+    assert "qmd hit body" in out
+    assert "Lakeside" not in out
+    assert fake.posts == []
 
 
 def test_probe_health_hits_the_health_endpoint(monkeypatch):
@@ -807,6 +1144,282 @@ def test_web_search_keeps_a_real_title_that_contains_a_dash(_fake_ddgs):
     assert "a history of the left bank" in out
 
 
+def test_brave_places_uses_rounded_location_and_formats_ratings(monkeypatch):
+    class Response:
+        def raise_for_status(self): pass
+        def json(self):
+            return {"results": [{"title": "Cafe One", "rating": {"ratingValue": 4.7,
+                     "bestRating": 5, "reviewCount": 123},
+                     "postal_address": {"displayAddress": "1 Main St"}}]}
+
+    calls = []
+    monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "test-key")
+    monkeypatch.setattr(vt.httpx, "get", lambda *a, **kw: (calls.append((a, kw)) or Response()))
+    result = vt.search_places_online("best coffee", (40.74402, -74.03241), "Hoboken")
+    assert result == "From the web: Cafe One, rated 4.7 out of 5 from 123 reviews, 1 Main St."
+    assert calls[0][1]["params"]["latitude"] == 40.74
+    assert calls[0][1]["params"]["longitude"] == -74.03
+    assert calls[0][1]["headers"] == {"X-Subscription-Token": "test-key"}
+
+
+def test_brave_places_query_contains_only_parsed_target_and_town(monkeypatch):
+    class Response:
+        def raise_for_status(self): pass
+        def json(self): return {"results": []}
+
+    calls = []
+    monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "test-key")
+    monkeypatch.setattr(vt.httpx, "get", lambda *a, **kw: (calls.append((a, kw)) or Response()))
+    vt.search_places_online("Find the best pizza near 123 Main Street, Hoboken", (40.74, -74.03), "Hoboken")
+    query = calls[0][1]["params"]["q"]
+    assert query == "pizza near Hoboken"
+    assert "123 Main Street" not in query
+
+
+def test_keyless_places_fallback_searches_town_without_coordinates(monkeypatch):
+    queries = []
+    monkeypatch.delenv("BRAVE_SEARCH_API_KEY", raising=False)
+    monkeypatch.setattr(vt, "_run_web_search", lambda query: queries.append(query) or "Cafe One: well reviewed.")
+    result = vt.search_places_online("best coffee", (40.74402, -74.03241), "Hoboken")
+    assert result == "From the web: Cafe One: well reviewed."
+    assert queries == ["coffee near Hoboken"]
+
+
+def test_web_search_no_hits_returns_plain_no_results_sentence(_fake_ddgs):
+    _fake_ddgs.hits = []
+    assert vt._run_web_search("pizza near Hoboken") == "I couldn't find that on the web."
+
+
+def test_online_places_no_hit_is_not_prefixed_as_a_result(monkeypatch):
+    monkeypatch.delenv("BRAVE_SEARCH_API_KEY", raising=False)
+    monkeypatch.setattr(vt, "_run_web_search", lambda query: "I couldn't find that on the web.")
+    assert vt.search_places_online("pizza near Hoboken", (40.74, -74.03), "Hoboken") == "I couldn't find that on the web."
+
+
+def test_online_places_query_uses_parsed_category_not_full_utterance(monkeypatch):
+    queries = []
+    monkeypatch.delenv("BRAVE_SEARCH_API_KEY", raising=False)
+    monkeypatch.setattr(vt, "_run_web_search", lambda query: queries.append(query) or "Found pizza.")
+    utterance = "What are the best pizza places near 123 Main Street, Hoboken?"
+    vt.search_places_online(utterance, (40.74, -74.03), "Hoboken")
+    assert queries == ["pizza near Hoboken"]
+    assert "123 Main Street" not in queries[0]
+
+
+def test_model_picture_call_is_suppressed_after_server_started_same_turn(monkeypatch):
+    calls = []
+    monkeypatch.setattr(vt, "_ARMED_NAMES", {"make_picture"})
+    monkeypatch.setitem(vt._DISPATCH, "make_picture",
+                        (lambda idea: calls.append(idea) or "Painting it now.", 1.0,
+                         "idea", "an idea", "picture maker", True))
+    monkeypatch.setattr(vt, "_SERVER_PICTURE_INTENT_AT", None)
+    monkeypatch.setattr(vt, "_USER_UTTERANCES", vt._USER_UTTERANCES)
+    idea = "a red fox"
+    vt.mark_server_picture_intent(idea)
+    duplicate = vt.execute("make_picture", {"idea": "a different picture the model invented"})
+    assert "already started" in duplicate
+    assert calls == []
+
+    vt.note_user_utterance()
+    fresh_turn = vt.execute("make_picture", {"idea": idea})
+    assert fresh_turn == "Painting it now."
+
+
+def test_typed_turn_then_model_picture_call_on_new_turn_is_allowed(monkeypatch):
+    calls = []
+    monkeypatch.setattr(vt, "_ARMED_NAMES", {"make_picture"})
+    monkeypatch.setitem(vt._DISPATCH, "make_picture",
+                        (lambda idea: calls.append(idea) or "Painting it now.", 1.0,
+                         "idea", "an idea", "picture maker", True))
+    vt.mark_server_picture_intent("a fox", turn_id="typed-turn", turn_revision=0)
+    result = vt.execute_for_turn("make_picture", {"idea": "a cat"}, "new-turn", 0)
+    assert result == "Painting it now."
+    assert calls == ["a cat"]
+
+
+def test_media_kind_reaches_the_dropin_and_skips_the_images_requirement(monkeypatch):
+    from patches import client_hello, client_media
+    client_hello.reset_for_tests()
+    client_hello.update(9, {"type": "client_hello", "v": 1, "device_id": "device9", "name": "Voice only",
+                            "kind": "wearable", "screen": None, "images": False, "camera": "none"})
+    client_hello.note_ptt(9, "down")
+    calls = []
+    monkeypatch.setattr(vt, "_ARMED_NAMES", {"make_picture"})
+    monkeypatch.setitem(vt._DISPATCH, "make_picture",
+                        (lambda idea, kind=None: calls.append((idea, kind)) or "Writing your song now.", 1.0,
+                         "idea", "an idea", "picture maker", True))
+    monkeypatch.setattr(client_media, "job_begin", lambda *a, **k: "job")
+    monkeypatch.setattr(client_media, "job_end", lambda *a, **k: True)
+    assert vt.execute("make_picture", {"idea": "a cat", "kind": "song"}) == "Writing your song now."
+    assert vt.execute("make_picture", {"idea": "a cat", "kind": "gif"}) == "Writing your song now."
+    assert calls == [("a cat", "song"), ("a cat", "gif")]
+    # a picture on the same screenless device is still refused
+    assert vt.execute("make_picture", {"idea": "a cat"}) == "This device can't show pictures."
+    assert vt.execute("make_picture", {"idea": "a cat", "kind": "picture"}) == "This device can't show pictures."
+    assert len(calls) == 2
+    client_hello.reset_for_tests()
+
+
+def test_handoff_owner_words_discards_model_task_and_memory(tmp_path, monkeypatch):
+    with MemoryStore(tmp_path / "memory.sqlite") as store:
+        store.add("The owner likes the Knicks", "core", "said")
+        vt.configure_memory(store)
+        calls = []
+        monkeypatch.setattr(vt, "_ARMED_NAMES", {"delegate_to_hermes"})
+        monkeypatch.setattr(vt, "_SERVER_HANDOFF_INTENT_AT", None, raising=False)
+        monkeypatch.setattr(vt, "_SERVER_HANDOFF_INTENT_TURN", None, raising=False)
+        monkeypatch.setattr(vt, "_USER_UTTERANCE_TEXT", {}, raising=False)
+        monkeypatch.setitem(vt._DISPATCH, "delegate_to_hermes",
+                            (lambda task: calls.append(task) or "started", 1.0,
+                             "task", "a task", "agent handoff", True))
+        vt.note_user_utterance("book me two seats for Friday", "turn-owner-words", 0)
+
+        result = vt.execute_for_turn(
+            "delegate_to_hermes",
+            {"task": "book seats, he likes the Knicks"},
+            "turn-owner-words", 0,
+        )
+        vt.configure_memory(None)
+
+    assert result == "started"
+    assert calls == ["book me two seats for Friday"]
+
+
+def test_model_handoff_call_is_blocked_after_server_handoff_in_same_turn(monkeypatch):
+    calls = []
+    monkeypatch.setattr(vt, "_ARMED_NAMES", {"delegate_to_hermes"})
+    monkeypatch.setattr(vt, "_SERVER_HANDOFF_INTENT_AT", None)
+    monkeypatch.setattr(vt, "_SERVER_HANDOFF_INTENT_TURN", None)
+    monkeypatch.setitem(vt._DISPATCH, "delegate_to_hermes",
+                        (lambda task: calls.append(task) or "started", 1.0,
+                         "task", "a task", "agent handoff", True))
+
+    vt.mark_server_handoff("turn-hand-off", 0)
+    result = vt.execute_for_turn("delegate_to_hermes", {"task": "model invented task"}, "turn-hand-off", 0)
+
+    assert "already handed this to" in result.lower()
+    assert calls == []
+
+
+def test_server_handoff_mode_keeps_server_execution_but_hides_model_tool(monkeypatch):
+    monkeypatch.setattr(vt, "AGENT_LANE_ARMED", False)
+    monkeypatch.setenv("VOICE_AGENT_HANDOFF", "server")
+    monkeypatch.delenv("VOICE_TOOLS", raising=False)
+    monkeypatch.setattr(vt, "_probe", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(vt, "_probe_health", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(vt, "_MEMORY_DB", None)
+    armed = vt.get_tool_defs()
+    assert "delegate_to_hermes" not in {tool["name"] for tool in armed}
+    assert vt.AGENT_LANE_ARMED is True
+
+    calls = []
+    monkeypatch.setitem(vt._DISPATCH, "delegate_to_hermes",
+                        (lambda task: calls.append(task) or "started", 1.0,
+                         "task", "a task", "agent handoff", True))
+    vt.note_user_utterance("Have the agent find a hotel")
+    result = vt.execute_server_handoff({"task": "find a hotel"}, "server-turn", 0)
+
+    assert result == "started"
+    assert calls == ["find a hotel"]
+
+
+def test_model_skill_mode_call_requires_current_server_confirmed_intent(monkeypatch):
+    calls = []
+    monkeypatch.setattr(vt, "_ARMED_NAMES", {"skill_mode"})
+    monkeypatch.setitem(vt._DISPATCH, "skill_mode",
+                        (lambda request: calls.append(request) or "Mode result", 1.0,
+                         "request", "a request", "voice mode", True))
+    monkeypatch.setattr(vt, "_SERVER_SKILL_INTENT_AT", None)
+    monkeypatch.setattr(vt, "_SERVER_SKILL_INTENT_TURN", None)
+    monkeypatch.setattr(vt, "_USER_UTTERANCES", 13)
+
+    vt.mark_server_skill_intent()
+    duplicate = vt.execute_for_turn("skill_mode", {"request": "sample-mode: traffic"}, "turn_6", 0)
+    vt.note_user_utterance()
+    next_turn = vt.execute_for_turn("skill_mode", {"request": "sample-mode: inbox"}, "turn_7", 0)
+
+    assert "already handled" in duplicate
+    assert "server-confirmed" in next_turn
+    assert calls == []
+
+
+def test_server_skill_execution_bypasses_model_guard_but_unconfirmed_call_is_rejected(monkeypatch):
+    calls = []
+    monkeypatch.setattr(vt, "_ARMED_NAMES", {"skill_mode"})
+    monkeypatch.setitem(vt._DISPATCH, "skill_mode",
+                        (lambda request: calls.append(request) or "Mode result", 1.0,
+                         "request", "a request", "voice mode", True))
+    monkeypatch.setattr(vt, "_SERVER_SKILL_INTENT_AT", None)
+    monkeypatch.setattr(vt, "_SERVER_SKILL_INTENT_TURN", None)
+    monkeypatch.setattr(vt, "_USER_UTTERANCES", 0)
+
+    result = vt.execute_server_skill_intent({"request": "sample-mode: traffic"}, 6, 0)
+    rejected = vt.execute_for_turn("skill_mode", {"request": "sample-mode: ordinary chat"}, "turn_6", 0)
+
+    assert result == "Mode result"
+    assert "server-confirmed" in rejected
+    assert calls == ["sample-mode: traffic"]
+
+
+def test_model_nearby_call_returns_cached_server_answer_without_running_again(monkeypatch):
+    calls = []
+    monkeypatch.setattr(vt, "_ARMED_NAMES", {"nearby"})
+    monkeypatch.setitem(vt._DISPATCH, "nearby",
+                        (lambda what: calls.append(what) or "A second card.", 1.0,
+                         "what", "a place category", "nearby places", True))
+    answer = "The server found Example Cafe, 0.2 miles away."
+    vt.mark_server_nearby_answer(answer, turn_id="nearby-turn", turn_revision=0, target="coffee")
+
+    result = vt.execute_for_turn("nearby", {"what": "coffee"}, "nearby-turn", 0)
+
+    assert result == answer
+    assert calls == []
+
+
+def test_nearby_cache_is_target_specific_within_same_turn(monkeypatch):
+    calls = []
+    monkeypatch.setattr(vt, "_ARMED_NAMES", {"nearby"})
+    monkeypatch.setattr(vt, "_places_local_allowed", lambda: True)
+    monkeypatch.setitem(vt._DISPATCH, "nearby",
+                        (lambda what: calls.append(what) or f"Fresh {what} answer.", 1.0,
+                         "what", "a place category", "nearby places", True))
+    vt.mark_server_nearby_answer("Server coffee answer.", turn_id="same", turn_revision=2, target="coffee")
+    assert vt.execute_for_turn("nearby", {"what": "pizza"}, "same", 2) == "Fresh pizza answer."
+    assert vt.execute_for_turn("nearby", {"what": "coffee"}, "same", 2) == "Server coffee answer."
+    assert calls == ["pizza"]
+
+
+def test_nearby_legacy_cache_also_checks_target(monkeypatch):
+    calls = []
+    monkeypatch.setattr(vt, "_ARMED_NAMES", {"nearby"})
+    monkeypatch.setattr(vt, "_places_local_allowed", lambda: True)
+    monkeypatch.setitem(vt._DISPATCH, "nearby",
+                        (lambda what: calls.append(what) or f"Fresh {what} answer.", 1.0,
+                         "what", "a place category", "nearby places", True))
+    vt.mark_server_nearby_answer("Server coffee answer.", target="coffee")
+    assert vt.execute_for_turn("nearby", {"what": "pizza"}, None, None) == "Fresh pizza answer."
+    assert vt.execute_for_turn("nearby", {"what": "coffee"}, None, None) == "Server coffee answer."
+    assert calls == ["pizza"]
+
+
+def test_screenless_tool_refusal_happens_before_job_begin(monkeypatch):
+    from patches import client_hello, client_media
+
+    client_hello.reset_for_tests()
+    client_hello.update(9, {"type": "client_hello", "v": 1, "device_id": "device9", "name": "Voice only",
+                            "kind": "wearable", "screen": None, "images": False, "camera": "none"})
+    client_hello.note_ptt(9, "down")
+    jobs = []
+    monkeypatch.setattr(vt, "_ARMED_NAMES", {"make_picture"})
+    monkeypatch.setitem(vt._DISPATCH, "make_picture",
+                        (lambda idea: "started", 1.0, "idea", "an idea", "picture maker", True))
+    monkeypatch.setattr(client_media, "job_begin", lambda *a, **k: jobs.append(a) or "job")
+    result = vt.execute("make_picture", {"idea": "a cat"})
+    assert result == "This device can't show pictures."
+    assert jobs == []
+    client_hello.reset_for_tests()
+
+
 # ── decision_lookup on a spoken sentence ─────────────────────────────────
 
 def test_decision_lookup_succeeds_on_a_natural_spoken_sentence(monkeypatch):
@@ -871,6 +1484,7 @@ def test_probed_arming_rebinds_instead_of_mutating(monkeypatch):
     # Every endpoint down -> only CORE_TOOLS arm, and nothing touches the network.
     monkeypatch.setattr(vt, "_probe", lambda *a, **k: False)
     monkeypatch.setattr(vt, "_probe_health", lambda *a, **k: False)
+    vt.configure_memory(None)
     rebound, armed = _armed_identity_is_replaced(monkeypatch)
     assert rebound, "get_tool_defs() mutated _ARMED_NAMES in place; it must rebind"
     assert vt._ARMED_NAMES == set(vt.CORE_TOOLS)
@@ -899,14 +1513,12 @@ def test_dropin_shadowing_builtin_warns_and_still_wins(monkeypatch, caplog):
     assert any("get_weather" in r.getMessage() for r in warnings)
 
 
-def test_knowledge_lookup_says_it_is_not_a_reminder_system():
-    # Patchbay ships no reminder tool; without this the model offers to
-    # "set a reminder" via knowledge_lookup. Remove if a reminder tool lands.
+def test_knowledge_lookup_no_longer_denies_reminders():
+    # The reminder tool landed (reminders.py), so knowledge_lookup must not tell the model
+    # "there is no way to set reminders" any more; it still says it is not a reminder system.
     descriptions = {t["name"]: t["description"] for t in vt.TOOL_DEFS}
-    assert descriptions["knowledge_lookup"].endswith(
-        " This searches saved notes only and is not a reminder system; "
-        "there is no way to set reminders - say so."
-    )
+    assert "no way to set reminders" not in descriptions["knowledge_lookup"]
+    assert "use the reminder tool" in descriptions["knowledge_lookup"]
 
 
 def test_send_to_hermes_description_is_honest_and_points_at_delegation():
@@ -914,3 +1526,528 @@ def test_send_to_hermes_description_is_honest_and_points_at_delegation():
     assert "does not act" in desc.lower() or "does not" in desc.lower()
     assert "delegate_to_hermes" in desc
     assert "chat with" in desc
+
+
+def test_voice_entry_delegation_reports_result_and_telegram_outcome(monkeypatch):
+    """delegate_to_hermes -> shim -> Telegram post -> hermes_status, end to end
+    through voice_tools.execute(); a send_to_hermes chat post is not a job."""
+    import threading
+    from pydantic import BaseModel
+
+    # This test imports Hermes after the file's light speech_to_speech stub
+    # is installed. Give the stub the two pipeline symbols Hermes imports.
+    pkg = sys.modules["speech_to_speech"]
+    monkeypatch.setattr(pkg, "__path__", [], raising=False)
+    pipeline = types.ModuleType("speech_to_speech.pipeline")
+    pipeline.__path__ = []
+    events = types.ModuleType("speech_to_speech.pipeline.events")
+    events.PipelineEvent = BaseModel
+    messages = types.ModuleType("speech_to_speech.pipeline.messages")
+    messages.TTSInput = lambda **kwargs: types.SimpleNamespace(**kwargs)
+    monkeypatch.setitem(sys.modules, "speech_to_speech.pipeline", pipeline)
+    monkeypatch.setitem(sys.modules, "speech_to_speech.pipeline.events", events)
+    monkeypatch.setitem(sys.modules, "speech_to_speech.pipeline.messages", messages)
+
+    from patches import hermes_cockpit as hc
+
+    monkeypatch.delenv("VOICE_HERMES_NOTIFY", raising=False)
+    monkeypatch.setattr(hc, "_HERMES_TARGET", "telegram:test-chat")
+    monkeypatch.setattr(hc.HermesCockpit, "_poll_loop", lambda self: None)
+    cockpit = hc.HermesCockpit()
+    cockpit.hermes_ok = True
+    posts = []
+    monkeypatch.setattr(
+        cockpit, "_tool_call",
+        lambda n, a, **kw: (posts.append((n, a)), {"success": True, "message_id": "42"})[1],
+    )
+    monkeypatch.setattr(hc, "_resolve_shim_token", lambda: "t")
+
+    class _Resp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"choices": [{"message": {"content": "the list is ready"}}]}
+
+    class _Client:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, *a, **kw):
+            return _Resp()
+
+    monkeypatch.setattr(hc.httpx, "Client", _Client)
+    monkeypatch.setattr(vt, "_cockpit", cockpit)
+    monkeypatch.setattr(vt, "_ARMED_NAMES", set())
+    monkeypatch.setattr(vt, "_CONFIRM_NAMES", set())
+    vt.note_user_utterance("make the list")
+
+    token = vt._ACTIVITY_TURN_CONTEXT.set(None)
+    try:
+        result = vt.execute("delegate_to_hermes", {"task": "make the list"})
+    finally:
+        vt._ACTIVITY_TURN_CONTEXT.reset(token)
+    assert result.startswith("Handed off to Scout")
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        notify = (cockpit._last_delegation or {}).get("notify") or {}
+        if notify.get("outcome") not in (None, "pending"):
+            break
+        time.sleep(0.01)
+    cockpit._reset_timer and cockpit._reset_timer.cancel()
+    cockpit._maybe_reset(cockpit._delegation_generation)  # force the card reset
+    summary = vt.execute("hermes_status", {"detail": "summary"})
+    assert "the list is ready" in summary
+    assert summary.endswith(" Telegram accepted the copy.")
+    assert len(posts) == 1
+
+    # A chat post is never a job start; send_to_hermes is not confirm-gated by default.
+    cockpit._last_delegation = None
+    cockpit._delegation = {"active": False, "task": None, "status": "idle", "started_ts": None, "result": None, "steps": []}
+    assert vt.execute("send_to_hermes", {"message": "start the job"}).startswith("Posted to your chat with Scout.")
+    assert cockpit._delegation["active"] is False
+    assert cockpit._last_delegation is None
+    assert len(posts) == 2
+
+
+# ── get_device_battery ───────────────────────────────────────────────────
+
+
+def test_get_device_battery_is_core(monkeypatch):
+    monkeypatch.delenv("VOICE_TOOLS", raising=False)
+    monkeypatch.setattr(vt, "_probe", lambda *a, **k: False)
+    monkeypatch.setattr(vt, "_probe_health", lambda *a, **k: False)
+    assert "get_device_battery" in vt.CORE_TOOLS
+    armed = vt.get_tool_defs()
+    assert "get_device_battery" in {t["name"] for t in armed}
+    assert "get_device_battery" in vt._ARMED_NAMES
+
+
+def test_get_device_battery_runs_without_reports(monkeypatch):
+    monkeypatch.delenv("VOICE_CLIENT_STATUS", raising=False)
+    client_status._state.clear()
+    monkeypatch.setattr(vt, "_ARMED_NAMES", set(vt.CORE_TOOLS))
+    assert vt.execute("get_device_battery", {}) == "None of your devices has reported a battery level."
+
+
+def test_get_device_battery_reports_a_device(monkeypatch):
+    monkeypatch.delenv("VOICE_CLIENT_STATUS", raising=False)
+    client_status._state.clear()
+    monkeypatch.setattr(vt, "_ARMED_NAMES", set(vt.CORE_TOOLS))
+    client_status.update(1, {"device": "Watch", "battery_pct": 63, "charging": False})
+    try:
+        assert vt.execute("get_device_battery", {}) == "No phone is connected. Watch: 63 percent, on battery"
+    finally:
+        client_status._state.clear()
+
+
+def test_remember_tool_explains_tiers_so_preferences_go_to_core():
+    """Live probe 2026-12-03: 'I'm a huge Knicks fan, I root for the Mets and Giants' was saved as a fact,
+    so it would only surface when a later question shared its words. The tier field must say what core is for."""
+    import importlib
+    vt = importlib.import_module("patches.voice_tools")
+    defs = [d for d in vt._MEMORY_TOOL_DEFS if d["name"] == "remember"] if hasattr(vt, "_MEMORY_TOOL_DEFS") else [
+        d for d in vt.TOOL_DEFS if d.get("name") == "remember"]
+    assert defs, "remember tool definition not found"
+    tier = defs[0]["parameters"]["properties"]["tier"]
+    assert "favourite teams" in tier["description"] and "standing preferences" in tier["description"]
+
+
+# ── retrieval frame: hits are labelled as possibly-unrelated search results ──
+
+_KNOWLEDGE_FRAME = (
+    "Search hits from the user's notes. They may be "
+    "unrelated to the question. Use them only if one actually answers it; if "
+    "none does, say you didn't find it in their notes. Never take a name, "
+    "place or number from text that doesn't answer the question.\n\n"
+)
+_CONVERSATION_FRAME = (
+    "Excerpts from the user's past chat sessions; they can include code, logs "
+    "and test data. They may be unrelated to the question. Report only what one "
+    "actually says about it, as something from the past; if none does, say you "
+    "didn't find it. Never state anything from them as a current fact about the "
+    "user.\n\n"
+)
+_DECISION_FRAME = (
+    "Search hits from the user's recorded decisions. They may be "
+    "unrelated to the question. Use them only if one actually answers it; if "
+    "none does, say you didn't find it in their decisions. Never take a name, "
+    "place or number from text that doesn't answer the question.\n\n"
+)
+
+
+def test_knowledge_lookup_hits_start_with_the_retrieval_frame():
+    vt._mcp_call = _Router({
+        "query": _qmd_query_result([_hit("kb/echo.md", "Echo gate")]),
+        "get": _qmd_get_result("The echo gate drops audio that correlates with TTS."),
+    })
+
+    out = vt._run_knowledge_lookup("echo gate")
+
+    assert out.startswith(_KNOWLEDGE_FRAME)
+    assert "drops audio that correlates" in out
+    assert vt._RETRIEVAL_FRAME == _KNOWLEDGE_FRAME
+
+
+def test_knowledge_lookup_no_hits_has_no_frame():
+    vt._mcp_call = _Router({"query": _qmd_query_result([])})
+
+    out = vt._run_knowledge_lookup("obscure thing")
+
+    assert out == vt._no_knowledge("obscure thing")
+    assert "Search hits" not in out
+
+
+def test_knowledge_lookup_relevance_floor_rejection_has_no_frame():
+    vt._mcp_call = _Router({
+        "query": _qmd_query_result([_hit("kb/cuda.md", "Q1_0 CUDA byte_perm PR")]),
+        "get": _qmd_get_result("Optimizes the Q1_0 CUDA dequant kernel."),
+    })
+
+    out = vt._run_knowledge_lookup("zzzqqq nonexistent topic")
+
+    assert out == vt._no_knowledge("zzzqqq nonexistent topic")
+
+
+def test_decision_lookup_hits_start_with_the_decision_frame(monkeypatch):
+    monkeypatch.setattr(vt.httpx, "Client", _FakeFaulkner({
+        "two processes": [_decision("Split the APK into two processes.", "lmkd kills processes.")]
+    }))
+
+    out = vt._run_decision_lookup("two processes")
+
+    assert out.startswith(_DECISION_FRAME)
+    assert "Decision: Split the APK into two processes." in out
+    assert vt._DECISION_RETRIEVAL_FRAME == _DECISION_FRAME
+
+
+def test_decision_lookup_miss_has_no_frame(monkeypatch):
+    monkeypatch.setattr(vt.httpx, "Client", _FakeFaulkner({}))
+
+    assert vt._run_decision_lookup("anything") == "I didn't find a recorded decision about anything."
+
+
+def test_result_caps_leave_the_excerpt_budget_after_the_frame():
+    assert vt._RESULT_CHARS["knowledge_lookup"] == 1800 + len(_KNOWLEDGE_FRAME)
+    assert vt._RESULT_CHARS["decision_lookup"] == 1200 + len(_DECISION_FRAME)
+    assert vt._RESULT_CHARS["conversation_lookup"] == 1200 + len(_CONVERSATION_FRAME)
+
+
+# ── conversation_lookup (Genesis, its own tool) ──────────────────────────
+
+def _defs(monkeypatch, genesis_up):
+    _stub_arming(monkeypatch, genesis_up)
+    return {t["name"]: t for t in vt.get_tool_defs()}
+
+
+def test_conversation_lookup_armed_iff_genesis_probe_ok(monkeypatch):
+    assert "conversation_lookup" in _defs(monkeypatch, True)
+    assert "conversation_lookup" not in _defs(monkeypatch, False)
+
+
+def test_conversation_lookup_never_armed_with_genesis_off(monkeypatch):
+    monkeypatch.setenv("GENESIS_API_URL", "off")
+    _stub_arming(monkeypatch, True)
+    monkeypatch.setattr(vt, "_GENESIS_URL", vt._genesis_url_from_env())
+    names = [t["name"] for t in vt.get_tool_defs()]
+    assert "conversation_lookup" not in names
+    assert vt._GENESIS_ARMED is False
+
+
+def test_conversation_lookup_description_and_schema_pinned(monkeypatch):
+    d = _defs(monkeypatch, True)["conversation_lookup"]
+    assert d["description"] == (
+        "Search the user's past conversations for what was said, asked or done "
+        "before. Use ONLY when the user asks about the past: what you talked "
+        "about, what they said or did, when something happened, 'remember "
+        "when'. Not for facts about the user's life or setup now; use "
+        "knowledge_lookup for those. Returns excerpts from past chat sessions; "
+        "say what was said and roughly when, in 1-2 spoken sentences, and never "
+        "present it as a current fact."
+    )
+    assert d["parameters"]["required"] == ["query"]
+    assert d["parameters"]["properties"]["query"]["description"] == "What to look for in past conversations."
+
+
+def test_knowledge_lookup_description_points_at_conversation_lookup(monkeypatch):
+    d = next(t for t in vt.TOOL_DEFS if t["name"] == "knowledge_lookup")["description"]
+    assert "and past conversations" not in d
+    assert "source documents and" not in d
+    assert "past conversations" not in d, "pointer is appended by get_tool_defs only when armed"
+
+
+_CONV_POINTER = " For what was said or done in past conversations, use conversation_lookup."
+
+
+def _kdesc(monkeypatch, genesis_up):
+    _stub_arming(monkeypatch, genesis_up)
+    monkeypatch.setattr(vt, "_probe", lambda url, payload: True)
+    monkeypatch.setattr(vt, "_load_dropin_tools", lambda: [])
+    return {t["name"]: t["description"] for t in vt.get_tool_defs()}["knowledge_lookup"]
+
+
+def test_conversation_pointer_only_when_conversation_lookup_armed(monkeypatch):
+    monkeypatch.setenv("VOICE_KNOWLEDGE_NAMES", "off")
+    assert _CONV_POINTER in _kdesc(monkeypatch, True)
+    assert "conversation_lookup" not in _kdesc(monkeypatch, False)
+
+
+def _names_file(tmp_path, monkeypatch, text):
+    f = tmp_path / "names.txt"
+    f.write_text(text, encoding="utf-8")
+    monkeypatch.setenv("VOICE_KNOWLEDGE_NAMES", str(f))
+    return f
+
+
+_NAMES_SENTENCE = (
+    " The user's own projects, devices and services include: {}. A question about one of "
+    "these is about the user's own setup: search first, never answer it from memory."
+)
+_HISTORY_CLAUSE = (
+    " But a question about what was said or done in past conversations goes to "
+    "conversation_lookup, even when it names one of these."
+)
+
+
+def test_knowledge_names_parsing(tmp_path, monkeypatch):
+    _names_file(tmp_path, monkeypatch,
+                "# comment\n\n  Garden   Bot  \nhomelab\nGARDEN BOT\nHomelab\n"
+                + "x" * 41 + "\n" + "y" * 40 + "\n  # indented comment\n")
+    assert vt._load_knowledge_names() == ["Garden Bot", "homelab", "y" * 40]
+
+
+def test_knowledge_names_capped_at_40(tmp_path, monkeypatch, caplog):
+    _names_file(tmp_path, monkeypatch, "\n".join(f"Name {i}" for i in range(55)))
+    with caplog.at_level("INFO", logger=vt.__name__):
+        names = vt._load_knowledge_names()
+    assert names == [f"Name {i}" for i in range(40)]
+    assert any("truncated" in r.getMessage() for r in caplog.records)
+
+
+def test_knowledge_names_off_and_missing_leave_description_unchanged(tmp_path, monkeypatch, caplog):
+    base = _kdesc(monkeypatch, True)
+    monkeypatch.setenv("VOICE_KNOWLEDGE_NAMES", "OFF")
+    assert _kdesc(monkeypatch, True) == base
+    monkeypatch.setenv("VOICE_KNOWLEDGE_NAMES", str(tmp_path / "nope.txt"))
+    with caplog.at_level("INFO", logger=vt.__name__):
+        assert _kdesc(monkeypatch, True) == base
+    assert any("nope.txt" in r.getMessage() for r in caplog.records)
+    assert "own projects" not in base
+
+
+def test_knowledge_names_default_path_is_the_sidecar(monkeypatch):
+    monkeypatch.delenv("VOICE_KNOWLEDGE_NAMES", raising=False)
+    assert vt._knowledge_names_path() == os.path.expanduser("~/speech-to-speech/knowledge_names.txt")
+    monkeypatch.setenv("VOICE_KNOWLEDGE_NAMES", "  ")
+    assert vt._knowledge_names_path() == os.path.expanduser("~/speech-to-speech/knowledge_names.txt")
+
+
+def test_knowledge_names_sentence_exact_once_with_history_clause_iff_armed(tmp_path, monkeypatch):
+    _names_file(tmp_path, monkeypatch, "Garden Bot\nHomelab\n")
+    sentence = _NAMES_SENTENCE.format("Garden Bot, Homelab")
+    armed = _kdesc(monkeypatch, True)
+    assert armed.count(sentence) == 1
+    assert armed.endswith(_CONV_POINTER + sentence + _HISTORY_CLAUSE)
+    unarmed = _kdesc(monkeypatch, False)
+    assert unarmed.endswith(sentence)
+    assert "conversation_lookup" not in unarmed
+
+
+def test_knowledge_names_read_at_call_time(tmp_path, monkeypatch):
+    f = _names_file(tmp_path, monkeypatch, "Garden Bot\n")
+    assert "Garden Bot" in _kdesc(monkeypatch, True)
+    f.write_text("Atlas\n", encoding="utf-8")
+    d = _kdesc(monkeypatch, True)
+    assert "Atlas" in d and "Garden Bot" not in d
+
+
+def test_knowledge_names_and_reminder_rewrite_coexist(tmp_path, monkeypatch):
+    _names_file(tmp_path, monkeypatch, "Project Atlas\n")
+    monkeypatch.setenv("VOICE_REMINDERS", "off")
+    d = _kdesc(monkeypatch, True)
+    assert vt._KNOWLEDGE_NO_REMINDERS in d
+    assert vt._KNOWLEDGE_REMINDER_POINTER not in d
+    assert _NAMES_SENTENCE.format("Project Atlas") in d
+
+
+def test_knowledge_names_apply_under_voice_tools_pin(tmp_path, monkeypatch):
+    _names_file(tmp_path, monkeypatch, "Project Atlas\n")
+    monkeypatch.setenv("VOICE_TOOLS", "knowledge_lookup")
+    monkeypatch.setattr(vt, "_load_dropin_tools", lambda: [])
+    d = {t["name"]: t["description"] for t in vt.get_tool_defs()}["knowledge_lookup"]
+    assert d.endswith(_NAMES_SENTENCE.format("Project Atlas"))
+    assert "conversation_lookup" not in d
+
+
+def test_conversation_lookup_hits_carry_frame_and_are_registered(monkeypatch):
+    _arm_genesis(monkeypatch, _genesis_payload("we benchmarked the wakeword gate last week"))
+    out = vt._run_conversation_lookup("wakeword gate")
+    assert out.startswith(_CONVERSATION_FRAME)
+    assert "benchmarked the wakeword gate" in out
+    assert vt._DISPATCH["conversation_lookup"][0] is vt._run_conversation_lookup
+    assert vt._BUILTIN_ACTIVITY_KIND["conversation_lookup"] == "memory"
+
+
+def test_conversation_lookup_miss_text_is_exact(monkeypatch):
+    _arm_genesis(monkeypatch, _genesis_payload())
+    assert vt._run_conversation_lookup("wakeword gate") == "I didn't find that in your past conversations."
+
+
+def test_conversation_lookup_relevance_floor_rejects_unrelated_hits(monkeypatch):
+    _arm_genesis(monkeypatch, _genesis_payload("The owner is staying at the Lakeside Inn."))
+    assert vt._run_conversation_lookup("wakeword gate") == vt._CONVERSATION_MISS
+
+
+def test_conversation_lookup_unarmed_never_contacts_genesis(monkeypatch):
+    fake = _FakeHTTP(post=_genesis_payload("leak"))
+    monkeypatch.setattr(vt.httpx, "Client", fake)
+    assert vt._run_conversation_lookup("leak") == vt._CONVERSATION_MISS
+    assert fake.posts == []
+
+
+# --- history questions routed to conversation_lookup -------------------------
+
+def _history_route(monkeypatch, words, armed, turn=("hist-turn", 0)):
+    calls = {"knowledge": [], "conversation": []}
+    monkeypatch.setattr(vt, "_ARMED_NAMES", set(armed))
+    monkeypatch.setattr(vt, "_USER_UTTERANCE_TEXT", {})
+    monkeypatch.setattr(vt, "_USER_UTTERANCES", 0)
+    for key, label in (("knowledge_lookup", "knowledge"), ("conversation_lookup", "conversation")):
+        monkeypatch.setitem(vt._DISPATCH, key,
+                            (lambda q, _l=label: calls[_l].append(q) or f"{_l} result", 1.0,
+                             "query", "something to look up", f"{label} lookup", True))
+    if words is not None:
+        vt.note_user_utterance(words, turn[0], turn[1])
+    return calls
+
+
+def test_history_words_reroute_knowledge_lookup_to_conversation(monkeypatch, caplog):
+    calls = _history_route(monkeypatch, "Did we ever talk about Hermes?",
+                           {"knowledge_lookup", "conversation_lookup"})
+    with caplog.at_level("INFO", logger=vt.logger.name):
+        out = vt.execute_for_turn("knowledge_lookup", {"query": "Hermes"}, "hist-turn", 0)
+    assert out == "conversation result"
+    assert calls == {"knowledge": [], "conversation": ["Hermes"]}
+    assert "history question -> conversation_lookup (model asked knowledge_lookup)" in caplog.text
+    assert "voice_tools.execute: conversation_lookup" in caplog.text
+
+
+def test_history_reroute_labels_the_activity_as_conversation_lookup(monkeypatch):
+    calls = _history_route(monkeypatch, "What did we talk about last week?",
+                           {"knowledge_lookup", "conversation_lookup"})
+    began = []
+    import types
+    fake = types.SimpleNamespace(job_begin=lambda kind, **kw: began.append(kind) or "j",
+                                 job_end=lambda *a, **k: None)
+    monkeypatch.setitem(sys.modules, "speech_to_speech.client_media", fake)
+    monkeypatch.setattr(sys.modules["speech_to_speech"], "client_media", fake, raising=False)
+    monkeypatch.setitem(vt._BUILTIN_ACTIVITY_KIND, "conversation_lookup", "memory-conv")
+    monkeypatch.setitem(vt._BUILTIN_ACTIVITY_KIND, "knowledge_lookup", "memory-know")
+    vt.execute_for_turn("knowledge_lookup", {"query": "last week"}, "hist-turn", 0)
+    assert began == ["memory-conv"]
+    assert calls["knowledge"] == []
+
+
+@pytest.mark.parametrize("words,armed", [
+    ("Did we ever talk about Hermes?", {"knowledge_lookup"}),                      # not armed
+    ("What is Hermes?", {"knowledge_lookup", "conversation_lookup"}),              # not history
+    ("Remember that we talked about the echo gate last week",
+     {"knowledge_lookup", "conversation_lookup"}),                                  # memory save
+    (None, {"knowledge_lookup", "conversation_lookup"}),                            # no owner words
+])
+def test_history_reroute_does_not_fire(monkeypatch, words, armed):
+    calls = _history_route(monkeypatch, words, armed)
+    out = vt.execute_for_turn("knowledge_lookup", {"query": "Hermes"}, "hist-turn", 0)
+    assert out == "knowledge result"
+    assert calls == {"knowledge": ["Hermes"], "conversation": []}
+
+
+def test_server_guard_for_media_does_not_invite_paraphrase(monkeypatch):
+    monkeypatch.setattr(vt, "_ARMED_NAMES", {"make_picture"})
+    monkeypatch.setitem(vt._DISPATCH, "make_picture",
+                        (lambda idea, kind=None: "ran", 1.0, "idea", "an idea", "picture maker", True))
+    vt.mark_server_picture_intent("a frog", kind="gif")
+    out = vt.execute("make_picture", {"idea": "a frog"})  # even a call that omits kind
+    assert out == ("The server already handled this request. Do not start it again and do not describe it; "
+                   "the server's line is what to say.")
+    vt.mark_server_picture_intent("a fox")
+    assert "already started this picture job" in vt.execute("make_picture", {"idea": "a fox"})  # picture wording kept
+
+
+@pytest.mark.parametrize("utterance,kind", [
+    ("make me a gif of a frog jumping", "gif"),
+    ("Make me a picture of a red fox", "picture"),
+])
+def test_server_caught_ask_blocks_the_models_same_turn_make_picture_call(
+        tmp_path, monkeypatch, _restore_framework_stubs, utterance, kind):
+    """Real call path. The server catch gets turn_key = the count of user messages in the chat history (an int);
+    the model's tool call arrives with the VAD turn id ("turn_N") and revision. Those are independent counters,
+    so the guard must not depend on them agreeing (live 2026-12-14 22:31: the duplicate ran and got "still making")."""
+    import patches.test_stream_watchdog  # noqa: F401
+    import patches.test_brain_control as brain_tests
+    from patches import brain_control
+
+    monkeypatch.setattr(brain_control, "voice_tools", vt)
+    control = brain_tests._make_brain_control(tmp_path)
+    control.tools_armed_names = ["make_picture"]
+    runs = []
+    monkeypatch.setattr(vt, "_ARMED_NAMES", {"make_picture"})
+    monkeypatch.setitem(vt._DISPATCH, "make_picture",
+                        (lambda idea, kind=None: runs.append((idea, kind)) or "Making it now.", 1.0,
+                         "idea", "an idea", "picture maker", True))
+    monkeypatch.setattr(vt, "_SERVER_PICTURE_INTENT_AT", None)
+    monkeypatch.setattr(vt, "_SERVER_PICTURE_INTENT_TURN", None)
+    monkeypatch.setattr(vt, "_USER_UTTERANCES", vt._USER_UTTERANCES)
+    vt.note_user_utterance(utterance, turn_id="turn_7", turn_revision=0)  # the pipeline's transcription seam
+    control._places_prompt(utterance, turn_key=4)  # 4th user message in the chat history
+    assert len(runs) == 1
+    # lm_output_processor: execute_for_turn(name, args, lm_output.turn_id, lm_output.turn_revision)
+    dup = vt.execute_for_turn("make_picture", {"idea": "a frog", "kind": kind}, "turn_7", 0)
+    assert len(runs) == 1, dup
+    # a media catch stores the server's own run result, which the refused duplicate returns verbatim
+    assert dup == "Making it now." if kind == "gif" else "already started this picture job" in dup
+    vt.note_user_utterance("another", turn_id="turn_8", turn_revision=0)  # the next utterance is a fresh turn
+    vt.execute_for_turn("make_picture", {"idea": "a frog", "kind": kind}, "turn_8", 0)
+    assert len(runs) == 2
+
+
+def test_refused_duplicate_returns_the_servers_own_note_and_handled_tools_follow_the_utterance_count(monkeypatch):
+    note = "Say the text between the « » marks now, exactly as written, and say nothing else. «I'm still making your video.»"
+    monkeypatch.setattr(vt, "_ARMED_NAMES", {"make_picture"})
+    monkeypatch.setitem(vt._DISPATCH, "make_picture",
+                        (lambda idea, kind=None: "ran", 1.0, "idea", "an idea", "picture maker", True))
+    monkeypatch.setattr(vt, "_SERVER_PICTURE_INTENT_AT", None)
+    monkeypatch.setattr(vt, "_USER_UTTERANCES", vt._USER_UTTERANCES)
+    assert vt.server_handled_tools() == set()
+    vt.mark_server_picture_intent("a frog", kind="video", result=note)
+    assert vt.server_handled_tools() == {"make_picture"}
+    assert vt.execute("make_picture", {"idea": "a frog", "kind": "picture"}) == note
+    vt.mark_server_picture_intent("a fox")  # a picture catch stores no result: the picture guard text stays
+    assert "already started this picture job" in vt.execute("make_picture", {"idea": "a fox"})
+    vt.note_user_utterance("next")
+    assert vt.server_handled_tools() == set()
+
+
+def test_server_confirm_passes_the_gate_once_for_exactly_that_tool_and_arg(monkeypatch):
+    calls = []
+    monkeypatch.setattr(vt, "_ARMED_NAMES", {"delegate_to_hermes", "confirm_action"})
+    monkeypatch.setattr(vt, "_CONFIRM_NAMES", {"delegate_to_hermes"})
+    monkeypatch.setattr(vt, "_CONFIRM_REFUSED", None)
+    monkeypatch.setattr(vt, "_CONFIRM_CONFIRMED", None)
+    monkeypatch.setitem(vt._DISPATCH, "delegate_to_hermes",
+                        (lambda task: calls.append(task) or "Handed off.", 1.0, "task", "a task", "agent handoff", True))
+    assert vt.needs_confirm("delegate_to_hermes") and not vt.needs_confirm("web_search")
+    vt.server_confirm("delegate_to_hermes", "find a hotel")
+    assert vt.execute_server_handoff({"task": "find a museum"}, None, 0).startswith("That needs your explicit go-ahead")
+    vt.server_confirm("delegate_to_hermes", "find a hotel")
+    assert vt.execute_server_handoff({"task": "find a hotel"}, None, 0) == "Handed off."
+    assert vt.execute_server_handoff({"task": "find a hotel"}, None, 0).startswith("That needs your explicit go-ahead")
+    assert calls == ["find a hotel"]
+    monkeypatch.setattr(vt, "_CONFIRM_NAMES", set())
+    assert not vt.needs_confirm("delegate_to_hermes")

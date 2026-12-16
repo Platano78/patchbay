@@ -1,0 +1,119 @@
+{
+  "skills": [
+    {
+      "id": "sage",
+      "names": [
+        "sage",
+        "slash sage"
+      ],
+      "patterns": [
+        "what would {name} do {rest}",
+        "{name} what do you think {rest}",
+        "ask {name} {rest}",
+        "ask what would {name} do {rest}",
+        "ast {name} {rest}",
+        "as {name} {rest}",
+        "{name} {rest}"
+      ]
+    },
+    {
+      "id": "roast",
+      "names": [
+        "roast"
+      ],
+      "patterns": [
+        "roast {rest}",
+        "rost {rest}"
+      ]
+    },
+    {
+      "id": "fake-horoscope",
+      "names": [
+        "fake horoscope"
+      ],
+      "patterns": [
+        "give me a fake horoscope {rest}",
+        "fake horoscope for {rest}"
+      ]
+    },
+    {
+      "id": "settle",
+      "names": [
+        "settle"
+      ],
+      "patterns": [
+        "settle this {rest}",
+        "settle an argument {rest}"
+      ]
+    },
+    {
+      "id": "joke",
+      "names": [
+        "joke",
+        "rodney dangerfield",
+        "dangerfield",
+        "mitch hedberg",
+        "hedberg",
+        "steven wright",
+        "stephen wright",
+        "george carlin",
+        "carlin",
+        "joan rivers",
+        "henny youngman",
+        "groucho marx",
+        "groucho",
+        "johnny carson",
+        "carson",
+        "norm macdonald",
+        "norm mcdonald",
+        "jimmy carr",
+        "tim vine"
+      ],
+      "patterns": [
+        "tell me a joke",
+        "tell me a joke {rest}",
+        "tell me a dirty joke",
+        "tell me a dirty joke {rest}",
+        "tell me a clean joke",
+        "tell me a clean joke {rest}",
+        "tell me a dark joke",
+        "tell me a dark joke {rest}",
+        "tell me a dad joke",
+        "tell me a dad joke {rest}",
+        "tell me a funny joke",
+        "tell me a funny joke {rest}",
+        "tell me a good joke",
+        "tell me a good joke {rest}",
+        "tell me another joke",
+        "tell me another one",
+        "tell me another",
+        "a joke in the style of {rest}",
+        "joke like {rest}",
+        "a joke like {rest}",
+        "make me laugh",
+        "make me laugh {rest}",
+        "that wasn't a joke",
+        "that wasn't funny",
+        "that was not a joke",
+        "that was not funny",
+        "that wasnt funny",
+        "tell me a {name} style joke",
+        "tell me a {name} joke",
+        "a {name} style joke",
+        "tell me a pun",
+        "tell me a pun {rest}"
+      ]
+    }
+  ],
+  "skip": [
+    "trivia-host",
+    "inside-joke",
+    "clap-back",
+    "summary",
+    "meme",
+    "no",
+    "research",
+    "web-research",
+    "youtube"
+  ]
+}

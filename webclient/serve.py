@@ -44,9 +44,18 @@ MODEL_PATHS = ("/models", "/v1/models")
 # 404 would put a failed-request error in every browser console for nothing.
 PERSONA_VOICES_PATH = "/persona-voices.json"
 PERSONAS_PATH = "/personas.json"  # same rule: index.html seedPersonas
+# Same rule for the installed-characters manifest (characters/player.mjs): no install is the
+# normal case, and an empty object reads to the player as "no characters" without a console 404.
+CHARACTERS_MANIFEST_PATH = "/characters/local/manifest.json"
+SEED_PATHS = (PERSONA_VOICES_PATH, PERSONAS_PATH, CHARACTERS_MANIFEST_PATH)
 
 
 class Handler(SimpleHTTPRequestHandler):
+    # Character engines are WebAssembly; browsers refuse to stream-compile
+    # them under any other type. Stated here so it does not depend on the
+    # platform's mime database.
+    extensions_map = {**SimpleHTTPRequestHandler.extensions_map, ".wasm": "application/wasm"}
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=HERE, **kwargs)
 
@@ -89,7 +98,7 @@ class Handler(SimpleHTTPRequestHandler):
         if ha_deck is not None and ha_deck.enabled() and path == "/ha/states":
             ha_deck.handle_states(self)
             return
-        if path in (PERSONA_VOICES_PATH, PERSONAS_PATH) and self._seed_absent(path):
+        if path in SEED_PATHS and self._seed_absent(path):
             self._serve_empty_json()
             return
         super().do_GET()
@@ -101,7 +110,7 @@ class Handler(SimpleHTTPRequestHandler):
         if path in MODEL_PATHS:
             self._serve_models(head=True)
             return
-        if path in (PERSONA_VOICES_PATH, PERSONAS_PATH) and self._seed_absent(path):
+        if path in SEED_PATHS and self._seed_absent(path):
             self._serve_empty_json(head=True)
             return
         super().do_HEAD()
@@ -170,7 +179,7 @@ class Handler(SimpleHTTPRequestHandler):
         # handling answers a repeat load with a cheap 304 instead of resending
         # the file. That keeps the never-serve-stale-during-iteration property
         # the blanket "no-store" was there for, without re-downloading the
-        # multi-megabyte avatar GLB on every page load. Deliberately not
+        # multi-megabyte asset on every page load. Deliberately not
         # "max-age": a timed cache is exactly what would serve something stale.
         cache = "no-store" if urlsplit(self.path).path in MODEL_PATHS else "no-cache"
         self.send_header("Cache-Control", cache)

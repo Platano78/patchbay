@@ -1,3 +1,5 @@
+# Modified from huggingface/speech-to-speech (Apache-2.0; see LICENSES/Apache-2.0.txt).
+# This file has been changed from the upstream original by the Patchbay patch pack.
 from dataclasses import dataclass, field
 from typing import Literal, Optional
 

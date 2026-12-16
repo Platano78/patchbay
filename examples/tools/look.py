@@ -11,7 +11,11 @@ reliably pick a mode on their own, so a regex decides, not the model):
 
 Frame source (decoupled): the webclient uploads the latest camera frame and the websocket
 layer writes it to $VOICE_CAMERA_FRAME (default /dev/shm/voice_camera_frame.jpg). This tool
-only READS that file; degrades to a calm spoken "can't see" when no fresh frame. Never raises.
+only READS that file. When there is no fresh frame it first asks the connected clients for one
+(client_media.request_camera_frame, up to 20 s, e.g. a phone that opens its camera), then
+carries on, or degrades to a calm spoken "can't see". Never raises.
+
+VOICE_ASSISTANT_NAME names the assistant in the request a client shows ("<name> wants to look").
 """
 from __future__ import annotations
 
@@ -48,7 +52,9 @@ TOOL_DEF = {
 }
 ARG_KEY = "question"
 REQUIRED = False
-TIMEOUT_S = 20.0
+TIMEOUT_S = 45.0  # up to 20 s asking a client for a frame, then the vision call
+_VISION_TIMEOUT_S = 20.0
+_CAMERA_ASK_S = 20.0
 TOOL_LABEL = "camera view"
 
 _FRAME_PATH = os.environ.get("VOICE_CAMERA_FRAME", "/dev/shm/voice_camera_frame.jpg")
@@ -59,6 +65,7 @@ _VISION_URL = os.environ.get("VISION_LLM_URL", "http://localhost:11434/v1/chat/c
 _VISION_MODEL = os.environ.get("VISION_LLM_MODEL", "llava")
 _MAX_FRAME_AGE_S = float(os.environ.get("VOICE_CAMERA_MAX_AGE_S", "10"))
 _MAX_CHARS = 600
+_ASSISTANT_NAME = os.environ.get("VOICE_ASSISTANT_NAME", "").strip() or "Your assistant"
 
 _SCAN_RE = re.compile(
     r"\b(scan|make a list|list (?:the|what|out|everything|all|them|these|those)|itemi[sz]e|inventory|"
@@ -91,7 +98,7 @@ def _vision(text_prompt, b64, response_format=None):
     req = urllib.request.Request(
         _VISION_URL, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"}
     )
-    resp = json.load(urllib.request.urlopen(req, timeout=TIMEOUT_S))
+    resp = json.load(urllib.request.urlopen(req, timeout=_VISION_TIMEOUT_S))
     return (resp["choices"][0]["message"]["content"] or "").strip()
 
 
@@ -104,11 +111,31 @@ def _spoken_list(items):
     return "I see " + ", ".join(items[:-1]) + ", and " + items[-1] + "."
 
 
+def _frame_age():
+    """Seconds since the camera frame was written, or None when there is no frame file."""
+    try:
+        return time.time() - os.stat(_FRAME_PATH).st_mtime
+    except OSError:
+        return None
+
+
+def _ask_client_for_frame():
+    """No fresh frame: ask the connected clients for one. True when a newer frame landed."""
+    try:
+        from speech_to_speech import client_media
+
+        return bool(client_media.request_camera_frame(_ASSISTANT_NAME + " wants to look", _CAMERA_ASK_S))
+    except Exception:
+        return False
+
+
 def run(question=None):
     q = (question or "").strip() or "What do you see?"
-    try:
-        age = time.time() - os.stat(_FRAME_PATH).st_mtime
-    except OSError:
+    age = _frame_age()
+    if age is None or age > _MAX_FRAME_AGE_S:
+        _ask_client_for_frame()
+        age = _frame_age()
+    if age is None:
         return "I can't see anything right now - the camera isn't on."
     if age > _MAX_FRAME_AGE_S:
         return "I can't see anything right now - the camera view is stale."

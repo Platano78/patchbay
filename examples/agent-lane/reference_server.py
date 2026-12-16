@@ -99,11 +99,16 @@ class State:
     cursor, pending approvals, and a log of sent messages. One instance per
     server run."""
 
-    def __init__(self) -> None:
+    def __init__(self, approval_during_task: str | None = None, approval_timeout_s: float = 60.0) -> None:
         self.lock = threading.Lock()
+        self.condition = threading.Condition(self.lock)
         self.cursor = 0
         self.approvals: list[dict[str, Any]] = []
         self.sent_messages: list[dict[str, Any]] = []
+        self.responded: list[dict[str, Any]] = []
+        self.resolutions: dict[str, str] = {}
+        self.approval_during_task = approval_during_task
+        self.approval_timeout_s = max(0.0, float(approval_timeout_s))
         self._next_approval_id = 1
 
     def seed_approval(self, summary: str) -> str:
@@ -138,6 +143,9 @@ def _dispatch_tool(state: State, name: str, arguments: dict[str, Any]) -> dict[s
             if match is None:
                 return {"error": f"unknown permission id: {approval_id}"}
             state.approvals.remove(match)
+            state.resolutions[str(approval_id)] = decision
+            state.responded.append({"id": approval_id, "decision": decision})
+            state.condition.notify_all()
         logger.info("permissions_respond: %s -> %s", approval_id, decision)
         return {"ok": True, "id": approval_id, "decision": decision}
 
@@ -148,7 +156,8 @@ def _dispatch_tool(state: State, name: str, arguments: dict[str, Any]) -> dict[s
         with state.lock:
             state.sent_messages.append(entry)
         logger.info("messages_send -> %s: %s", target, message)
-        return {"ok": True}
+        # Hermes' real accepted shape; the cockpit treats anything else as unconfirmed.
+        return {"success": True, "message_id": str(len(state.sent_messages))}
 
     return {"error": f"unknown tool: {name}"}
 
@@ -266,7 +275,21 @@ class ShimHandler(_JSONHandlerMixin):
         for message in body.get("messages") or []:
             if message.get("role") == "user":
                 task = message.get("content") or ""
-        text = f"I worked on: {task}" if task else "I worked on: (no task given)"
+        result = None
+        if self.state.approval_during_task:
+            approval_id = self.state.seed_approval(self.state.approval_during_task)
+            with self.state.condition:
+                resolved = self.state.condition.wait_for(
+                    lambda: approval_id in self.state.resolutions,
+                    timeout=self.state.approval_timeout_s,
+                )
+                if resolved:
+                    decision = self.state.resolutions.pop(approval_id)
+                    result = f"{'approved' if decision == 'allow-once' else 'denied'}: {task}"
+                else:
+                    self.state.approvals = [item for item in self.state.approvals if item.get("id") != approval_id]
+                    result = f"expired: {task}"
+        text = result or (f"I worked on: {task}" if task else "I worked on: (no task given)")
         logger.info("chat.completions -> %r", text)
         self._send_json(
             200,
@@ -285,11 +308,13 @@ def create_servers(
     mcp_port: int = 8088,
     token: Optional[str] = None,
     seed_approvals: Optional[list[str]] = None,
+    approval_during_task: str | None = None,
+    approval_timeout_s: float = 60.0,
 ) -> tuple[State, ThreadingHTTPServer, ThreadingHTTPServer]:
     """Build (but do not start) both servers, sharing one State. Port 0
     binds an OS-assigned ephemeral port -- read it back from
     ``server.server_address[1]`` (used by the test suite)."""
-    state = State()
+    state = State(approval_during_task=approval_during_task, approval_timeout_s=approval_timeout_s)
     for text in seed_approvals or []:
         state.seed_approval(text)
     shim_cls = _make_handler(ShimHandler, state=state, token=token)
@@ -305,6 +330,10 @@ def main(argv: Optional[list[str]] = None) -> None:
     parser.add_argument("--shim-port", type=int, default=8087)
     parser.add_argument("--mcp-port", type=int, default=8088)
     parser.add_argument("--token", default=None, help="require this bearer token on /v1/chat/completions")
+    parser.add_argument("--approval-during-task", default=None,
+                        help="pause each delegated task until this approval is answered (reference/tests only)")
+    parser.add_argument("--approval-timeout-s", type=float, default=60.0,
+                        help="seconds before an unanswered task approval expires (default: 60)")
     parser.add_argument(
         "--seed-approval",
         action="append",
@@ -316,7 +345,8 @@ def main(argv: Optional[list[str]] = None) -> None:
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     state, shim_server, mcp_server = create_servers(
-        args.host, args.shim_port, args.mcp_port, args.token, args.seed_approval
+        args.host, args.shim_port, args.mcp_port, args.token, args.seed_approval,
+        args.approval_during_task, args.approval_timeout_s,
     )
 
     threads = [

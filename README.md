@@ -13,11 +13,10 @@ lists whichever tools your pipeline actually armed at startup.*
 
 A self-hostable local voice-agent cockpit: the Hugging Face
 [`speech-to-speech`](https://github.com/huggingface/speech-to-speech) framework
-paired with a static web cockpit (`webclient/`) that includes an avatar pane
-with an **avatar selector dropdown** to pick among bundled
-[TalkingHead](https://github.com/met4citizen/TalkingHead) 3D heads (GLB) or a
-2D still-image avatar (mouth lip-synced from the same audio) — the head choice
-is user-owned and persisted, independent of the active theme — a
+paired with a static web cockpit (`webclient/`) that includes a character pane
+(a generic player for characters you install yourself, with a **Character**
+selector; with none installed it shows a level ring) — the choice is
+user-owned and persisted, independent of the active theme — a
 brain/persona selector panel, and a settings UI for switching LLM backends
 live over the WebSocket control channel. The persona panel ships with a
 library of ten built-in personas (offered starting points, never
@@ -27,8 +26,8 @@ like, then hit Apply.
 This repo is a **skeleton**: the custom cockpit UI and the patch pack that
 wires persona/brain switching into `speech-to-speech` are here, but the
 framework itself is fetched at install time and your model endpoints are
-yours. Example 3D avatar heads ship with it (see *Bundled assets*); the
-optional 2D still-image avatar is an image you supply.
+yours. No characters ship with it: the character player draws whatever engine
+and files you install (see `webclient/characters/README.md`).
 
 ## Who this is for
 
@@ -39,7 +38,8 @@ Linux; speech-to-text and text-to-speech run on the CPU, so no GPU is
 needed on this side. It is not a hosted product: there are no accounts and
 no authentication, and it is meant to run on your own machine or network.
 Start with [SETUP.md](SETUP.md); agents acting for you start with
-[AGENTS.md](AGENTS.md).
+[AGENTS.md](AGENTS.md). One persona spoken by several voices:
+[docs/multi-voice-personas.md](docs/multi-voice-personas.md).
 
 ## Architecture
 
@@ -50,7 +50,7 @@ Start with [SETUP.md](SETUP.md); agents acting for you start with
  speech-to-speech pipeline (patched)
    ├─ STT   — parakeet-tdt (default; remote-transcription opt-in, see *STT backends*)
    ├─ LLM   — OpenAI-compatible chat-completions endpoint ("brain")
-   └─ TTS   — pocket (default; remote-speech opt-in, see *TTS backends*)
+   └─ TTS   — pocket (the runbook's choice, selected with `--tts pocket`; remote-speech opt-in, see *TTS backends*)
         ▲
         │  HTTP :8770 (static files, /models, /ha/* when configured)
  webclient/serve.py
@@ -59,7 +59,7 @@ Start with [SETUP.md](SETUP.md); agents acting for you start with
 - The browser cockpit connects to the pipeline over a single WebSocket
   (`ws://<hostname>:8765`) for audio in/out plus JSON control messages
   (`config_get`/`config_set` — brain selection, persona text, chat reset).
-- `webclient/serve.py` (stdlib only) serves, on `:8770`: the cockpit's own
+- `webclient/serve.py` (stdlib only; Home Assistant live push optionally needs `websockets`) serves, on `:8770`: the cockpit's own
   static files; `/models` and `/v1/models`, a small JSON status reporting
   whether something is listening on TCP port 8765 (the pipeline's default
   WebSocket port; fixed, it does not follow `--ws_port`; Linux only, read from
@@ -95,6 +95,37 @@ Start with [SETUP.md](SETUP.md); agents acting for you start with
   template flag that adds its own brevity instruction overlaps
   `VOICE_SYSTEM_RULES`; set `VOICE_SYSTEM_RULES=off` if you want only the
   model's.
+- A brain entry may carry `"fallback": true` (optionally with a short
+  `"label"` that is spoken). If a request to the active brain fails before it
+  produces any output (connection refused, connect timeout, or an HTTP 5xx
+  such as a 503 "Loading model"), that one request is retried on the fallback
+  brain, and you hear "My main brain isn't answering, so this is <label>."
+  before the answer. The next request tries the active brain first again. A
+  4xx, a read timeout, or a failure after output started does not fall back.
+  With no fallback configured, or if it fails too, the turn says "My brain
+  isn't answering right now. Try again in a few minutes." instead of going
+  silent. Neither sentence is written into the conversation history. At most
+  one entry is honoured (the first, with a warning); the active brain is never
+  its own fallback; `VOICE_FALLBACK_BRAIN` (below) overrides the flag. The
+  retried request is a copy of the original, not a fresh one. A fallback marked
+  `"local": true` receives it complete (memory, location and memory tools
+  included); for any other fallback memory and memory tools are removed, but
+  your town or approximate coordinates (the ambient location line) and local
+  time can still be in it. Mark as `fallback` only a brain you would trust with
+  the conversation (see *Phone context* below).
+
+### Long-term memory
+
+Memory is a shared SQLite store for standing preferences and other facts. It is
+injected into the system message only when the active `brains.json` entry has
+`"local": true`; hosted or unmarked entries receive no memory. Add that flag
+only to endpoints you control locally. The cockpit's Memory panel can view,
+edit, forget, restore and undo entries. Voice memory tools are offered only on
+an enabled local brain. Set `VOICE_MEMORY=off` to disable memory, or
+`VOICE_MEMORY_EXTRACT=off` to disable idle extraction while keeping saved
+memory available. The default database is `${XDG_DATA_HOME:-~/.local/share}/patchbay/memory.sqlite`;
+`VOICE_MEMORY_DB` changes its path. Nothing is automatically deleted: forgetting
+marks an entry inactive so Undo can restore it.
 
 ### Finding your local model server
 
@@ -119,11 +150,13 @@ system `python3`; with a custom `INSTALL_DIR`, use `$INSTALL_DIR/.venv/bin/pytho
 
 ```bash
 # one or more named hosts (repeat --host)
-~/speech-to-speech-main/.venv/bin/python3 patches/brain_discovery.py --host 10.0.0.20 --host 10.0.0.30
+~/speech-to-speech-main/.venv/bin/python3 patches/brain_discovery.py --host 'host-a.example' --host 'host-b.example'
 
 # or a whole private block, same known port list
-~/speech-to-speech-main/.venv/bin/python3 patches/brain_discovery.py --cidr 10.0.0.0/24
+~/speech-to-speech-main/.venv/bin/python3 patches/brain_discovery.py --cidr "$PRIVATE_LAN_CIDR"
 ```
+
+Replace the example host names or set `PRIVATE_LAN_CIDR` to the private subnet you intend to scan.
 
 `--cidr` takes **private address space only** and at most a `/24` (256
 addresses); anything wider or public is refused outright rather than
@@ -140,8 +173,10 @@ over it when both are set.
 It only finds servers that are already running — it starts nothing, and it
 never writes `brains.json` for you (the printed snippet is yours to paste
 in). Also reachable live, once the pipeline is up: the settings panel's
-"Scan for local models" button under **Brain**, for adding a second brain
-without a restart — that button is loopback-only, the LAN modes are the
+"Scan for local models" button under **Brain** lists what it found and shows a
+snippet to copy. It does not register anything: add the snippet to `brains.json`,
+restart the pipeline, then switch brains. The button scans loopback only (unless
+the pipeline's environment sets `BRAIN_DISCOVERY_URLS`); the LAN modes are the
 CLI's.
 
 ### Hosted brains
@@ -185,8 +220,10 @@ mode `0600`), with `api_key_var` naming which line to read.
 `"model": "auto"` is **not safe** on any hosted lane — unlike a self-hosted
 server, none of these three expose a loaded-model status, so `"auto"` just
 means "whatever is first in the provider's catalogue". Pick a real model id
-(`brain_lanes.py show <type>` prints a live spread from the provider's own
-`/v1/models`).
+(`brain_lanes.py show <type>` always prints configuration guidance; for OpenRouter
+and NVIDIA NIM, whose catalogues need no key, it also lists live ids from `/v1/models`
+when `httpx` is installed and the network is up, so run it with the framework venv's python.
+For Anthropic, list models with your own key.)
 
 Anthropic's own docs call its OpenAI-compatible layer "not considered a
 long-term or production-ready solution … primarily intended to test and
@@ -195,8 +232,9 @@ destination.
 
 ### One conversation, many screens
 
-Every connected browser is a window onto the **same** session: one chat
-history, one brain, one voice. Start a conversation at the desk, continue it
+Connected browsers share the active brain, the reply audio and the live events: one
+conversation, one brain, one voice. (A device that has its own persona can have its own
+conversation thread and voice; that is personalization, not privacy isolation.) Start a conversation at the desk, continue it
 from the phone — that continuity is deliberate. Events are broadcast live to
 whoever is connected at that moment; a device that reconnects (screen lock,
 backgrounded tab, reload) also gets the last N completed turns replayed into
@@ -250,9 +288,9 @@ tailnet name). Anything else is rejected, and the rejection is logged once per
 connection naming `VOICE_WS_ORIGINS`. This is a behavior change from versions
 before v2.0.0, where unset meant no restriction at all — if your setup relies on a
 page served from a genuinely different host opening this socket, set
-`VOICE_WS_ORIGINS` explicitly (above) to keep that working. Setting the env
-var at all — to any value, including just `-` — fully overrides this default
-and keeps the exact allowlist semantics described above.
+`VOICE_WS_ORIGINS` explicitly (above) to keep that working. Setting the env var to a non-empty list — including just `-` — fully overrides this default
+and keeps the exact allowlist semantics described above. An empty, blank or commas-only value counts as
+unset: the same-host default stays on.
 
 **DNS rebinding is stopped by a separate Host-header check** — in both
 processes (the pipeline's socket and `serve.py`), including with
@@ -273,7 +311,7 @@ different name you legitimately reach the box under goes in
 
 If you want genuinely separate conversations per device, don't look for a
 toggle — run a **second pipeline instance** on another port (`--ws_port 8766`
-plus a second systemd unit) and point the other device at it. Both instances
+plus a second systemd unit) and point the other device at it. That separates live audio and chat history only: both instances still share the same memory, reminders, persona, voice choice and clone files unless you run them under different OS accounts or set distinct `VOICE_MEMORY_DB`, `VOICE_REMINDERS_FILE`, `VOICE_PERSONA_FILE`, `VOICE_MODEL_OVERRIDES_FILE`, `VOICE_CHOICE_FILE` and `VOICE_CLONE_DIR` (and separate TLS ports). Both instances
 can share the same LLM endpoint, which is stateless per request; the cost is a
 second copy of STT+TTS on CPU. Per-client sessions inside one instance would
 require restructuring the upstream framework's single-conversation design and
@@ -285,9 +323,9 @@ Self-hosting this requires Linux, an OpenAI-compatible chat-completions LLM
 endpoint (local or remote), Python with its `venv` module (tested on 3.10,
 3.12 and 3.14), `git`, `curl`, and about 6 GB of disk for the framework,
 its venv and the downloaded model weights. STT (`parakeet-tdt`) and TTS
-(`pocket`, the default) both run CPU-only — a GPU only helps the LLM you
-point it at. SETUP.md step 0 lists every download with its size and
-licence.
+(`pocket`, which the runbook selects with `--tts pocket`) both run CPU-only — a GPU only helps the LLM you
+point it at. SETUP.md step 0 estimates the standard install's downloads with their sizes and
+licences; the optional features in step 6 add more.
 
 **Full step-by-step runbook: [SETUP.md](SETUP.md).** It's written to be
 followed exactly — one command per step, an expected output to check
@@ -300,31 +338,13 @@ with sudo, or user units without).
 
 ## Bundled assets & what you supply
 
-**Bundled:** twelve example 3D avatar heads (GLB) in `webclient/avatar/model/`.
-They are **not uniformly licensed** — per-file terms are in
-`webclient/avatar/model/LICENSE-NOTE.txt`:
+**Bundled:** no characters, no 3D heads. The character player
+(`webclient/characters/`) is generic and draws characters from an engine you
+install under `webclient/characters/local/` (git-ignored); until then the pane
+shows a level ring. The format is in `webclient/characters/README.md`.
 
-- Six are mirrored from the [TalkingHead](https://github.com/met4citizen/TalkingHead)
-  repo's own public distribution. `mpfb.glb` is CC0. `brunette.glb` and
-  `brunette-t.glb` (Ready Player Me) are CC BY-NC 4.0. `avatarsdk.glb`
-  (AvatarSDK), `avaturn.glb` (Avaturn) and `vroid.glb` (VRoid Studio) are for
-  non-commercial use.
-- Six (`old-man`, `young-woman`, `heavyset-neutral`, `professional-woman`,
-  `young-man`, `elder-woman`) were generated for this project from MakeHuman
-  Community CC0 asset packs; the mesh, morph and texture content is CC0, and
-  the embedded rig derives from TalkingHead's MIT-licensed MPFB rig.
-
-The MIT `LICENSE` covers Patchbay's own code; it does not relicense these
-assets. For any non-personal use, check each head's terms or replace it with
-one you have rights to. The HeadAudio viseme model (`model-en-mixed.bin`)
-and vendored three.js/TalkingHead/HeadAudio libraries are included (MIT).
-
-**You supply:** a still image at `webclient/avatar/refs/<name>.png` (gitignored)
-if you want the 2D still-image avatar — it's lip-synced by
-`webclient/avatar/avatar2d.mjs`; and your own theme reference images if you use
-the theming tools under `webclient/themes/`. You can also drop in any extra
-TalkingHead-compatible GLB and add one line to `AVATAR_REGISTRY` in
-`webclient/index.html`.
+**You supply:** the engine and character files (optional), and your own theme
+reference images if you use the theming tools under `webclient/themes/`.
 
 ## Optional integrations
 
@@ -338,21 +358,62 @@ them.
 | Env var | Default | Purpose |
 |---|---|---|
 | `BRAINS_JSON` | `~/speech-to-speech/brains.json` | path to your brain registry |
+| `VOICE_MEMORY_DB` | `${XDG_DATA_HOME:-~/.local/share}/patchbay/memory.sqlite` | SQLite file for shared long-term memory |
+| `VOICE_MEMORY` | `on` | set to `off` to disable memory storage, injection, tools and panel operations |
+| `VOICE_MEMORY_EXTRACT` | `on` | set to `off` to disable background idle extraction |
+| `VOICE_MEMORY_EXTRACT_IDLE_S` | `120` | seconds of quiet before background extraction runs |
+| `VOICE_MEMORY_OFFER_WINDOW_S` | `300` | a suggested memory is offered in conversation ("want me to remember that ...?") only this many seconds after it was suggested; older ones wait in the Memory panel. `0` = never offer in conversation |
+| `VOICE_FALLBACK_BRAIN` | unset | name of the brains.json brain to retry on when the active brain fails before any output, overriding a `"fallback": true` entry; `off` disables the fallback. See the `"fallback"` note in the brain section |
 | `HERMES_SHIM_URL` | `http://localhost:8087/v1/chat/completions` | optional Hermes "shim" brain endpoint — see *Agent lane (optional)* below |
+| `VOICE_HERMES_SHIM_MODEL` | `hermes-codex` | model id sent to the Hermes shim for delegated jobs; set it to the id of an approval-capable shim model if yours serves one |
 | `HERMES_SHIM_TOKEN_FILE` | `~/.hermes/shim.env` | optional Hermes shim token file |
 | `HERMES_MCP_URL` | `http://localhost:8088/mcp` | optional Hermes MCP endpoint (cockpit brain) |
-| `HERMES_TARGET` | *(unset — required for `send_to_hermes`)* | your own chat with Hermes, `platform:chat_id` per Hermes `channels_list`. `send_to_hermes` posts a note there (Hermes does not act on it), and a finished or failed delegation is reported there with Hermes's full answer (`VOICE_HERMES_NOTIFY=off` to stop) |
+| `HERMES_TARGET` | *(unset — required for `send_to_hermes`)* | your own chat with Hermes, `platform:chat_id` per Hermes `channels_list`. `send_to_hermes` posts a note there (Hermes does not act on it), and a finished or failed delegation is reported there with Hermes's full answer (`VOICE_HERMES_NOTIFY=off` to stop). `hermes_status` says whether Telegram accepted that copy, and `send_to_hermes` says when Hermes rejected the post; "accepted" means the API took it, not that it was read |
+| `VOICE_AGENT_NAMES` | `Hermes` | comma-separated configured agent names and recogniser spellings; first entry is used in spoken lines, receipts, and approval snapshots; all entries are accepted by the server-side hand-off parser |
+| `VOICE_AGENT_HANDOFF` | `both` | `both` enables server parsing and the model tool; `server` hides the model's delegation tool and uses the server parse; `model` disables server parsing |
 | `QMD_MCP_URL` | `http://localhost:8070/mcp` | optional QMD knowledge endpoint (voice tools) |
-| `VOICE_TOOLS` | *(unset)* | pin the armed voice-tool set to a comma-separated list |
+| `VOICE_TOOLS` | *(unset)* | pin the armed voice-tool set to a comma-separated list at startup/reload (a brain switch can still add memory and `nearby` tools) |
 | `VOICE_TOOLS_DIR` | *(unset)* | directory of drop-in local voice tools (one `.py` per tool) |
+| `IMAGE_SERVER_URL` | *(unset: `make_picture` not offered)* | base URL of an image server speaking Black Wire Forge's HTTP API (`examples/tools/make_picture.py`) |
+| `IMAGE_SERVER_LANES` | `rig,pcreate` | ordered lanes `make_picture` tries; the first one reporting `up` is used, nothing is ever started or switched |
+| `IMAGE_SERVER_MODE` | `flux3` | image mode id; `flux3` lets the server's prompt writer expand a short spoken idea |
+| `IMAGE_SERVER_PUBLIC_URL` | *(unset: `IMAGE_SERVER_URL` is used when it is already a private or tailnet IPv4 address)* | base URL the phone can reach, e.g. `http://10.0.0.5:3998`; `make_picture` can also make songs, short videos and GIFs, and the phone downloads the finished file from here. Must be `http://` plus a private (10/8, 172.16/12, 192.168/16) or tailnet (100.64/10) IPv4 literal; the phone app also requires port `3998`. With no usable base those requests answer that they aren't set up |
+| `SONG_WRITER_URL` | *(unset: songs are instrumental)* | full chat-completions URL (e.g. `http://localhost:8080/v1/chat/completions`) used once per song to write lyrics; any failure falls back to an instrumental |
+| `SONG_WRITER_MODEL` | *(unset: field omitted)* | model id sent to `SONG_WRITER_URL` |
+| `BRAVE_SEARCH_API_KEY` | *(unset: online place search and `image_search` use are unavailable)* | Brave Search API key for nearby place search and `examples/tools/image_search.py` |
+| `VOICE_SKILLS_DIR` | *(unset: `skill_mode` not offered)* | directory of `<name>/SKILL.md` voice guides that `examples/tools/skill_mode.py` turns into voice modes |
+| `VOICE_SKILLS_PRIVATE_DIR` | *(unset: only `VOICE_SKILLS_DIR`)* | a second skills directory, same layout, for guides that must stay out of the shared tree; a private skill id replaces a shared one of the same id. `skill_mode.py` and the intent allowlist both read it |
+| `VOICE_SKILL_EXTRAS` | `skill_extras/` beside `skill_mode.py` | private additions per skill id: `<id>.md`, `.pre.md`, `.last.md`, `.sub.json`, and `<id>.bank.jsonl`, a retrieval bank (one JSON object per line: `id`, `text`, `styles`, `form`, `credit`) of which three unseen-in-30-days entries are appended to the mode's prompt |
+| `VOICE_SKILLS_NO_RECENT` | *(empty: every mode gets its recent list)* | comma list of voice-mode ids that get no "RECENT - DO NOT REPEAT" block (fact modes, where an earlier answer must not steer a repeat question); they still record what was said |
+| `VOICE_SKILLS_RECENT_ANY_TARGET` | *(empty: the recent list is per target)* | comma list of voice-mode ids whose "RECENT - DO NOT REPEAT" block lists the last 5 replies across every target of the mode (for modes where the target means nothing, such as jokes); `VOICE_SKILLS_NO_RECENT` wins over it |
+| `VOICE_SKILLS_CHECK_REPEAT` | *(empty: replies stream as usual)* | comma list of server-run voice-mode ids (e.g. `joke,roast`) whose reply is read whole before it is spoken, checked against that mode's recent replies (a sentence 75% similar, or a 7-word run in common) and redone up to twice with a "you repeated X" hint; the least-overlapping draft ships if all three repeat. Costs one full wait (plus a redo on a repeat) on those modes only; a tool-call turn or any error in the check speaks the draft as it is |
+| `VOICE_SKILLS_STATE` | `state/` beside `skill_mode.py` | where the per-skill recent list and the bank's shown-ids record are kept |
+| `VOICE_ASSISTANT_NAME` | `Your assistant` | name shown in the "wants to look" camera request that `look.py` sends |
 | `VOICE_MODEL_OVERRIDES_FILE` | next to your persona file, `model_overrides.json` | where per-brain model overrides set from the panel are stored |
 | `VOICE_CHOICE_FILE` | next to your persona file, `voice_choice.json` | where the voice picked from the panel is stored, so it survives a restart |
 | `VOICE_CLONE_DIR` | `~/speech-to-speech/voices` | where custom (cloned) voice states are stored |
 | `VOICE_AUDITION_TEXT` | `Hi, I'm {name}. This is how I sound.` | sample spoken after a voice switch; `off` disables |
 | `VOICE_PHONE_CONTEXT` | *(unset)* | set to `off` to disable phone context server-side, even if a client has it toggled on |
-| `GENESIS_API_URL` | `http://localhost:8080` | optional Agent-Genesis endpoint; adds a conversation-history lane to `knowledge_lookup`. Probed at startup — if nothing answers, the lane is silently dropped |
+| `VOICE_CLIENT_HELLO` | `on` | set to `off` to ignore optional client capability declarations and keep legacy routing |
+| `VOICE_MEDIA_ROUTE` | `origin` | `all` broadcasts cards to every connected client; `origin` routes cards to the asking device and mirror clients |
+| `VOICE_DEVICE_TOOLS` | *(unset)* | `line-only` keeps the full tool list for prompt-cache speed while enforcing device capability refusals when a tool is called |
+| `VOICE_PLACES_DB` | *(unset — nearby places off)* | read-only SQLite places database built by the included `places_import.sh` command; enables local reverse geocoding and nearby-place answers |
+| `VOICE_PLACES_REGION` | `us` | Geofabrik extract slug used by the cockpit's **Update maps** action |
+| `VOICE_PLACES_IMPORT_SCRIPT` | *(auto-detected)* | path to an alternate map importer when the default cannot be located |
+| `VOICE_NOMINATIM_FALLBACK` | *(off)* | set to `on` to allow Nominatim reverse geocoding only when `VOICE_PLACES_DB` is unset; coordinates are rounded to three decimals before sending |
+| `VOICE_DEFAULT_PLACE` | *(unset)* | place name or `lat,lon` used as the home anchor for nearby places when no eligible phone fix exists; coordinates should be rounded to about 100 m |
+| `VOICE_CALENDAR_ICS_FILE` | *(unset: `calendar_agenda` not offered)* | path to a mode-`0600` file of secret ICS feed URLs, one per line (optional `label \| url`); enables the read-only calendar. See [docs/calendar.md](docs/calendar.md) |
+| `VOICE_CALENDAR_TZ` | `America/New_York` | time zone for "today" and for floating-time events |
+| `VOICE_CALENDAR_CLOUD` | *(unset)* | set to `on` to let a cloud brain read calendar answers; otherwise calendar answers go only to brains marked `"local": true` |
+| `VOICE_REMINDERS` | `on` | set to `off` to turn reminders and the list off (no parsing, no firing, and the two tools say so) |
+| `VOICE_REMINDERS_FILE` | `${XDG_DATA_HOME:-~/.local/share}/patchbay/reminders.json` | where reminders and list items are kept (mode `0600`) |
+| `VOICE_REMINDERS_TZ` | `VOICE_CALENDAR_TZ`, else `America/New_York` | time zone for "at 2", "tomorrow morning" and the times spoken back |
+| `VOICE_REMINDERS_CLOUD` | *(unset)* | set to `on` to let a cloud brain list, cancel or check off (anything that repeats stored texts); adding works on any brain |
+| `VOICE_REMINDERS_SPEAK` | `on` | `off`: a due reminder is sent to the device but not spoken |
+| `VOICE_DISTANCE_UNITS` | `miles` | distance units for nearby results: `miles` or `km`/`metric` |
+| `GENESIS_API_URL` | `http://localhost:8080` | optional Agent-Genesis endpoint; arms a `conversation_lookup` tool (past conversations). Probed at startup — if nothing answers, the tool is silently dropped. `off` disables it (no probe) |
 | `FAULKNER_API_URL` | `http://localhost:8086` | optional Faulkner-DB endpoint backing `decision_lookup`. Same probe-or-drop behaviour |
-| `HA_URL` / `HA_TOKEN` | *(unset — deck off)* | read by **`webclient/serve.py`**, not the pipeline: when both are set (HA's base URL, e.g. `http://homeassistant.local:8123`, and a long-lived access token), `serve.py` holds a connection to Home Assistant and serves the cockpit's control deck at `/ha/states`, `/ha/stream` and `/ha/intent`; with either unset those routes don't exist. The token never leaves `serve.py`. Only a fixed list of domains and services is forwarded (lights, switches, fans, covers, climate, scenes, **locks — including unlock**, and `homeassistant` on/off/toggle). `/ha/intent` only accepts a `Content-Type: application/json` POST (else `415`) whose `Origin`, if the browser sent one, has the same hostname as the `Host` it was sent to (else `403`). There is still no authentication: anyone who can reach `serve.py` can operate those devices, so with HA configured keep `serve.py` on `127.0.0.1` or put your own authentication in front of it (see [SECURITY.md](SECURITY.md)). The `home_assistant` example tool reads the same two variables in the *pipeline's* environment |
+| `HA_URL` / `HA_TOKEN` | *(unset — deck off)* | read by **`webclient/serve.py`**, not the pipeline: when both are set (HA's base URL, e.g. `http://homeassistant.local:8123`, and a long-lived access token), `serve.py` holds a connection to Home Assistant (live push needs the `websockets` package in the interpreter that runs `serve.py`; without it, it polls every ten seconds) and serves the cockpit's control deck at `/ha/states`, `/ha/stream` and `/ha/intent`; with either unset those routes don't exist. The token is sent to Home Assistant by `serve.py` and is withheld from browser clients. Only a fixed list of domains and services is forwarded (lights, switches, fans, covers, climate, scenes, **locks — including unlock**, and `homeassistant` on/off/toggle). `/ha/intent` only accepts a `Content-Type: application/json` POST (else `415`) whose `Origin`, if the browser sent one, has the same hostname as the `Host` it was sent to (else `403`). There is still no authentication: anyone who can reach `serve.py` can operate those devices, so with HA configured keep `serve.py` on `127.0.0.1` or put your own authentication in front of it (see [SECURITY.md](SECURITY.md)). The `home_assistant` example tool reads the same two variables in the *pipeline's* environment |
 
 ### Agent lane (optional)
 
@@ -366,8 +427,7 @@ plugs into the cockpit's delegate/status/approve lane. See
 [`examples/agent-lane/`](examples/agent-lane/) for a runnable reference
 server to develop and test against, and
 [`examples/agent-lane/verify_contract.py`](examples/agent-lane/verify_contract.py)
-to check your own shim against the contract — it's stdlib-only, so you can
-run it before you have a pipeline installed at all.
+to check a server against the contract. **It is write-capable** (it submits a test task and sends a test message): run it against the reference server, or against yours only with permission and a designated test target, passing the required token with `--token`. It uses the model `hermes-codex` regardless of `VOICE_HERMES_SHIM_MODEL`, so an auth or model mismatch can fail it for a deployment that works. It is stdlib-only, so you can run it before you have a pipeline installed at all.
 
 Hermes is the maintainer's own implementation of this contract — **a
 separate, self-hosted agent service**, not part of Patchbay, not bundled,
@@ -395,7 +455,7 @@ the behaviour described.
 | `VOICE_STREAM_MAX_S` | `120.0` | hard ceiling on a single LLM streaming response, in seconds. Exists because an HTTP read timeout does not bound *total* duration — a model trickling one token at a time can hold the thread open indefinitely without ever tripping a read timeout. `off` disables |
 | `VOICE_MAX_TOKENS` | `1024` | `max_tokens` sent with every LLM request. A spoken answer never needs more, and it bounds a runaway generation. `off` disables |
 | `VOICE_TOOL_CALL_CAP` | `8` | maximum tool-call **rounds** in one turn (one model response may hold several calls; each response counts once) before it is cut off, so a tool loop cannot run forever; `0`/`off` disables. Separately, a call identical to an earlier one in the same turn (same tool, same arguments ignoring case and spacing) is not run again: the model is told so and answers from what it has (only `web_search`, `get_weather` and `sports_scores` are guarded this way; every other tool may repeat) |
-| `VOICE_DEFAULT_PLACE` | *(unset)* | a place name (`Springfield`) or `lat,lon` (`40.0,-75.0`) that `get_weather` uses when the caller names no place and the client has sent no location, so a device without a location still answers "what's the weather today". A client's own location wins over it. Unset: the assistant asks for a place. Read on every call. With coordinates, no place name is sent to Open-Meteo |
+| `VOICE_DEFAULT_PLACE` | *(unset)* | a place name (`Springfield`) or `lat,lon` (`40.0,-75.0`) used as the home fallback for `get_weather` and nearby places when no eligible phone fix exists. Nearby coordinates should be rounded to about 100 m. Unset: the assistant asks for a place. Read on every call. With coordinates, no place name is sent to Open-Meteo |
 | `VOICE_WEATHER_UNITS` | *(unset)* | `fahrenheit` or `celsius`: the unit `get_weather` speaks for every place, overriding the default rule (Fahrenheit and mph for the US and the other countries that use them, Celsius and km/h elsewhere). A unit the user asks for in the call still wins. Read on every call. With no country (coordinates, a phone location) and this unset, Celsius |
 | `VOICE_TOOL_FILLER_EVERY` | `3` | how often a spoken filler ("Let me check.") plays during a tool chain — every Nth round, so rounds 1, 4, 7… A long chain doesn't chatter |
 | `VOICE_ECHO_GATE` | *(unset — off)* | server-side echo/speech discrimination, so the assistant does not hear itself. `on` gates, `observe` scores and logs without ever dropping audio, `off`/unset disables. Start with `observe` and read the logs before enabling; `journalctl -u patchbay -o cat | python3 examples/echo_gate_report.py` summarises those logs and says whether any echo was ever measured |
@@ -404,15 +464,21 @@ the behaviour described.
 | `VOICE_OVERLAP_OBSERVE` | *(unset — off)* | a measurement instrument, not a feature: set to `1` (needs `VOICE_ECHO_GATE=observe` or `on`, otherwise it logs a warning and stays inert) and an open-mic client **streams the microphone to the server during replies** (the same data path the wake-word gate already receives while asleep). The server scores those frames with the echo gate, labelled `phase=playback`, and never sends them to the pipeline, so nothing changes in how the assistant listens or answers. Read the result with `examples/echo_gate_report.py`, which then also prints a per-playback-window table. Remove it after the collection session. Push-to-talk is unaffected |
 | `VOICE_HERMES_ANNOUNCE` | *(on)* | speak a short notice when a Hermes delegation completes. `off` disables |
 | `VOICE_HERMES_NOTIFY` | *(on)* | with `HERMES_TARGET` set, post the full result of a finished or failed Hermes delegation to that chat. `off` disables. (A finished delegation is always written into the assistant's own conversation so it can tell you the result.) |
+| `VOICE_AGENT_NAMES` | `Hermes` | comma-separated configured names and recogniser spellings for the background agent; first entry is spoken and shown on cards |
+| `VOICE_AGENT_HANDOFF` | `both` | `both`, `server`, or `model`: choose between explicit server parsing, the model delegation tool, or both |
 | `VOICE_PARROT` | *(unset)* | sets the **startup** state of **parrot mode**, a diagnostic: every turn is spoken back to you verbatim with no LLM involved, so you can hear whether the whole audio path — synthesis, streaming, playback, avatar — actually works. Not a conversational mode; the assistant will only ever repeat you. Set to `1` to start armed; leave unset to start disarmed. Toggle it live from the settings panel's Connection section afterwards — no restart needed, so you never have to kill the conversation you're diagnosing. Short-circuits a turn before the LLM sees it; turn it off again to restore normal conversation |
 | `VOICE_CAMERA_FRAME` | `/dev/shm/voice_camera_frame.jpg` | where a client-pushed camera frame is written for the vision tool to read |
 | `VOICE_SCREEN_FRAME` | `/dev/shm/voice_screen_frame.jpg` | same, for a shared screen frame |
 | `VOICE_WS_ORIGINS` | *(unset — no-Origin clients + same-Host origins only)* | comma-separated allowlist of page origins permitted to open the WebSocket, fully overriding the default. The entry `-` also admits clients that send no `Origin` header (scripts, health probes). See *Who can connect* above — this is the control for cross-site WebSocket hijacking, which a VPN cannot stop |
 | `VOICE_ALLOWED_HOSTS` | *(unset — IP addresses, `localhost`, this machine's own names incl. its Tailscale name, and `VOICE_WS_ORIGINS` hostnames are allowed)* | comma-separated list of extra hostnames accepted in the `Host` header of both the pipeline's WebSocket and the cockpit's HTTP server — the DNS-rebinding guard. Hostnames named in `VOICE_WS_ORIGINS` or listed here are trusted; the single value `*` turns the check off entirely (any Host accepted). See *Who can connect* above |
-| `VOICE_SYSTEM_RULES` | *(built-in text)* | overrides the pipeline-level system instruction appended to every request for every brain. It is a pipeline invariant, not a persona — it exists because some models collapse answer length as history grows. `off` disables |
+| `VOICE_SYSTEM_RULES` | *(built-in text)* | overrides the pipeline-level system instruction appended to every request for every brain. It is a pipeline invariant, not a persona — it exists because some models collapse answer length as history grows. The default also tells the model not to invent names, places, numbers or facts, and to say so when a tool returned no answer. `off` disables |
 | `VOICE_DATE_ANCHOR` | *(on)* | appends `Today's date is <Weekday>, <Month> <D>, <YYYY>.` (the pipeline host's local date, no clock time, recomputed every request) to the system message, so the model does not guess its training-era year. `off` disables |
 | `VOICE_AFFECT` | *(unset — off)* | per-turn delivery conditioning. The brain prefixes each reply with a short note — `[affect: what this moment is - how it should sound]` — which is stripped before the text is spoken or shown, and sent to the TTS server as that one request's `instructions` field. `on` enables the note; `words` additionally asks the brain to write the reply in the register its own note names. Needs a TTS backend that accepts `instructions` (a `remote-speech` server that does not declare `accepts_instructions: false`); an operator-set speech style always takes precedence over it. Off by default and byte-identical to absent when off. Measured effect is delivery — pacing and register — not laughter or other paralinguistic events |
+| `VOICE_AFFECT_CUE` | `short` | `full` asks the brain to write the "how it should sound" half of the affect note as emotion, pace, pitch, energy and emphasis (for example `sad and sorry, slow pace, low pitch, very low energy, soft`), the form VoxCPM2 was trained on, and allows up to twenty-five words. `short` leaves the rule exactly as before. Only matters when `VOICE_AFFECT` is on |
+| `VOICE_AFFECT_TAGS` | *(unset — off)* | comma-separated inline sound tags, written without brackets (for example `laughing,sigh,breath`), that the brain may put in its spoken words, at most one per reply and only where a person would really make that sound. **Only works with a TTS engine that understands inline `[tag]` sounds (VoxCPM2); any other engine will read the tag out loud.** The on-screen transcript hides the tags; only the speech engine receives them. Only active when `VOICE_AFFECT` is on; invalid names are dropped with a warning |
 | `VOICE_VOCAB_FILE` | `~/speech-to-speech/vocab.txt` | vocabulary for the post-transcription **vocab snap** (next section). Missing file = feature off; `off` disables even if the file exists |
+| `VOICE_KNOWLEDGE_NAMES` | `~/speech-to-speech/knowledge_names.txt` | names of your own projects, devices and services, added to the notes-search tool's description (next section). Missing file = feature off; `off` disables even if the file exists |
+| `VOICE_KNOWLEDGE_EXCLUDE` | *(unset — nothing excluded)* | comma-separated QMD collection names the notes search skips (for example an archive of unrelated templates), so they cannot take result slots. The search then covers every other collection, **including ones added later**. The collection list is read from QMD once, at the first notes search after the pipeline starts, so restart the pipeline to pick up new collections. If QMD returns no listing, the search covers all collections (one warning in the log) and never fails; names that match no collection are ignored (logged once). `VOICE_KNOWLEDGE_COLLECTIONS` (an include list) wins when both are set. Unset = all collections |
 | `VOICE_PERSONA_FILE` | `~/speech-to-speech/persona.json` | where personas set from the panel are stored (config sidecar, survives a framework reinstall) |
 | `VOICE_TOOL_FILLERS` | *(seven built-ins)* | pipe-separated (`\|`) list of spoken fillers, since a phrase may contain a comma. `off` disables. If `examples/render_fillers.py` has rendered a phrase in the active voice, the clip plays instantly; otherwise the phrase is spoken through the TTS as before |
 | `VOICE_TURN_FILLER` | `off` | `on` plays one short filler from the same pool when a turn has ended and no reply audio has started `VOICE_TURN_FILLER_DELAY_MS` later. Only for turns that were transcribed (an unanswered or blank turn gets none), only from a pre-rendered clip in the active voice (no clip, no filler), never after reply audio started, never on top of a tool filler (and a tool filler skips if a turn filler just played), cancelled by new speech or a barge-in. Not recorded anywhere: audio only. A client that cannot tolerate a clip before the reply connects with `?turn_filler=0` on its websocket URL and is skipped |
@@ -445,7 +511,7 @@ Both need the `remote-transcription` / `remote-speech` backends on a speech serv
 ~/speech-to-speech-main/.venv/bin/python3 examples/render_fillers.py --base-url http://HOST:PORT             # all voices; --voice ryan to limit
 ```
 
-`--rate` must equal the pipeline output rate (the TTS handler's `remote_speech_sample_rate`, 16000 unless you set it) and `--source-rate` the rate the server returns (48000 for voxcpm2). Existing clips are skipped; `--force` re-renders. Turn fillers also need `VOICE_TURN_FILLER=on`, and Smart Turn `VOICE_SMART_TURN=act` (or `shadow` to only log what it would decide).
+`--rate` must equal the pipeline output rate (the TTS handler's `remote_speech_sample_rate`, 16000 unless you set it) and `--source-rate` the rate the server returns (48000 for voxcpm2). Its defaults (`--model voxcpm2`, 48000 Hz) differ from the pipeline's own (`tts-1`, 24000 Hz): match `--model`, `--source-rate` and `--rate` to the backend that is running. Without `--voice` it expects the server's voice list to be `{"voices": ["name", ...]}`; if your server lists voice objects, pass `--voice` explicitly. Existing clips are skipped; `--force` re-renders. Turn fillers also need `VOICE_TURN_FILLER=on`, and Smart Turn `VOICE_SMART_TURN=act` (or `shadow` to only log what it would decide).
 
 ## Vocabulary snap (optional)
 
@@ -480,6 +546,23 @@ deliberately conservative:
 
 Each rewrite is logged at INFO as `vocab snap: 'Vox EPM' -> 'VoxCPM'`.
 
+## Your own names (optional)
+
+A small model answers "What is Project Atlas?" from general knowledge unless it is told that Atlas is
+yours. List the names of your own projects, devices and services in `~/speech-to-speech/knowledge_names.txt`
+(or point `VOICE_KNOWLEDGE_NAMES` at another path) and the brain searches your notes for them first.
+One name per line, `#` starts a comment line; names over 40 characters are dropped, duplicates
+(ignoring case) are merged, and only the first 40 are used:
+
+```
+Garden Bot
+Homelab
+Project Atlas
+```
+
+Restart the pipeline to apply edits. It is **off until the file exists**. One limit: a question about
+past conversations that names a listed item can be sent to the notes search instead of the conversation search.
+
 ## Voice tools
 
 The voice agent's LLM can call a small set of server-side tools (defined in
@@ -491,8 +574,12 @@ The voice agent's LLM can call a small set of server-side tools (defined in
 | `sports_scores` | Final and live scores and start times for one league (NBA, NFL, MLB, NHL, WNBA, MLS, college football and men's basketball, Premier League), optionally one team and a day | ESPN public scoreboard JSON |
 | `web_search` | Search the public web; results also appear as clickable links on screen | DuckDuckGo (`ddgs`) |
 | `knowledge_lookup` | Search your own notes, projects, and research | QMD MCP (`QMD_MCP_URL`) |
+| `conversation_lookup` *(optional)* | Search past conversations for what was said or done before | Agent Genesis (`GENESIS_API_URL`); history-worded questions ("did we ever talk about X") are routed here even when the model picks `knowledge_lookup` |
 | `decision_lookup` *(optional)* | Look up a recorded design decision and its rationale ("why did we…") | Faulkner-DB (`FAULKNER_API_URL`) |
-| `set_mood` | Set the interface/avatar mood — only when the user asks for an expression or mood change | none — client-side visual only |
+| `reminder` | Set, list or cancel reminders ("in 20 minutes", "at 2", "tomorrow morning"); the device that asked is alerted when one is due | none: kept on the server (`VOICE_REMINDERS_FILE`) |
+| `todo_list` | Add to, read, or check off a simple shopping/to-do list | none: kept on the server |
+| `get_device_battery` | Battery level and charging state of the user's connected devices (clients that send a `client_status` frame, plus the web app's own battery) | none — reports what clients sent |
+| `set_mood` | Set the interface mood — only when the user asks for an expression or mood change | none — client-side visual only |
 | `delegate_to_hermes` *(optional)* | Hand off a long-running / multi-step task to Hermes | Hermes shim (`HERMES_SHIM_URL`) |
 | `hermes_status` *(optional)* | Report Hermes' status (summary, last result, recent steps, or pending approvals) | Hermes MCP (`HERMES_MCP_URL`) |
 | `send_to_hermes` *(optional)* | Post a note into your own chat with Hermes (Hermes does not act on it; use `delegate_to_hermes` for anything it should do) | Hermes MCP (`messages_send` → `HERMES_TARGET`) |
@@ -512,12 +599,16 @@ description defends against a document that says "approve the pending
 request".
 
 Arming is **availability-probed once at pipeline start**: the weather, search,
-and mood tools are always armed; `knowledge_lookup` is armed only if the QMD MCP
-endpoint answers a probe, and `decision_lookup` only if Faulkner-DB does; the three Hermes tools are armed only if the Hermes MCP
+mood, reminder and list tools are always armed; `knowledge_lookup` is armed only if the QMD MCP
+endpoint answers a probe, `conversation_lookup` only if Agent Genesis answers its health probe, and `decision_lookup` only if Faulkner-DB does; the three Hermes tools are armed only if the Hermes MCP
 endpoint answers a probe. This keeps a self-hoster without those services from
 arming dead tools the LLM would call and then narrate as failures. Set
 `VOICE_TOOLS=<comma-list>` to pin the set explicitly (no probing — only listed
-names that exist are kept). Probing happens at startup only, so **restart the
+names that exist are kept at startup and on an explicit tools reload; a later brain
+switch can still add the memory and `nearby` tools, and server-side spoken-command
+handling such as calendar and reminders is separate: use `VOICE_MEMORY=off`,
+`VOICE_REMINDERS=off` and leave calendar and places unconfigured to turn those off).
+Probing happens at startup only, so **restart the
 pipeline to re-arm** after bringing a service up or down. The settings UI's
 "N armed" count shows the result. `web_search` results also surface as a
 clickable **Links card** in the cockpit.
@@ -526,7 +617,7 @@ When a tool times out or fails, the model is told so and instructed not to
 guess or retry; the web-search and weather results carry a "Checked at" time.
 If the reply after a tool call comes back empty, the agent says a short
 "Sorry, I didn't get an answer for that." instead of going silent. Each executed
-tool logs one INFO line (name, milliseconds, first 200 characters of the result).
+tool logs one INFO line: name, milliseconds and the first 200 characters of the result (for calendar, reminder and list tools only the result's length, not the text). Treat other tool logs as potentially sensitive. With the `remote-speech` backend every synthesis request also logs its full spoken text at INFO, which can include calendar titles, reminders and remembered facts: restrict log access and retention, or suppress INFO logging for sensitive conversations.
 
 ### Add your own tools
 
@@ -556,6 +647,33 @@ user confirms it; see below). No restart needed to pick up changes — the setti
 "Reload tools" button re-probes and re-arms live (also
 `{"type":"config_set", "reload_tools":true}` over the WS).
 
+### Pictures, camera requests and voice modes
+
+Three more drop-ins in `examples/tools/` send pictures to every connected client or change how
+the assistant answers. A tool that needs a missing setting is not offered (the loader logs a one-line
+skip warning).
+
+- `make_picture.py` generates an image on an image server (see `IMAGE_SERVER_*` above). It answers at
+  once ("Painting it now...") and a background thread delivers the picture when it is ready, so the
+  voice reply never waits. If no configured lane is up it says the picture lanes are offline.
+- `image_search.py` shows a web image for "show me a picture of ...", using the Brave image search API.
+  It takes the first result that downloads as an image of at most 5 MB, refuses non-public addresses,
+  and delivers it the same way.
+- `skill_mode.py` turns a folder of markdown guides into voice modes ("roast me", "what would X do about Y").
+  The tool's description lists each skill with its trigger phrases; the guide text (capped at 4000
+  characters, chat-platform parts removed) goes back to the model with an instruction to answer in that
+  style, spoken. The dispatcher passes one argument, so the skill name or a trigger phrase rides inside
+  the request.
+- `look.py` now asks the connected clients for a camera frame when it has no fresh one, and waits up to 20 s.
+
+Under the hood `patches/client_media.py` does the wire work. `send_image(bytes, caption, source)` center-crops
+to a square, resizes to 466x466, encodes a baseline JPEG of at most 90000 bytes (needs Pillow, which the
+framework venv ships) and sends `image_begin`, `image_chunk` (base64, at most 12000 characters each) and
+`image_end` to the requesting screen and its mirrors (to every client when the origin is unknown or `VOICE_MEDIA_ROUTE=all`), one image at a time; the browser mirrors cards by default. `request_camera_frame(reason, timeout_s)` targets the originating device when it can supply a camera and broadcasts `camera_request` otherwise, and waits for `$VOICE_CAMERA_FRAME` to be rewritten; a client answers with the existing
+`camera_frame` message, optionally carrying the request's `request_id`. Every message stays under 32768
+bytes. Clients that do not know these message types ignore them. Keep and Toss happen on the client;
+a client may report them with `image_choice`, which the server only logs.
+
 ### Confirming consequential actions
 
 Some tools do something you would not want done on a misheard word — spend
@@ -563,18 +681,27 @@ money, send a message, delete something. Set `VOICE_CONFIRM_TOOLS` to a
 pipe-separated list of tool names (or mark a drop-in `CONSEQUENTIAL = True`) and
 those tools are **refused on the first call**: the agent is told to explain what
 will happen and ask you outright. Only after you agree, and the agent calls
-`confirm_action` naming that tool, does a retry go through. The yes has to be
-yours: `confirm_action` is refused until you have spoken again after the
-refusal, so the model cannot refuse, confirm and retry inside one turn.
+`confirm_action` naming that tool, does a retry go through. `confirm_action` is
+refused until you have spoken again after the refusal, so the model cannot
+refuse, confirm and retry inside one turn. The server checks only that another
+final transcript arrived, not what it said: the model has to read your reply as
+a yes, so this is a guard against a misheard word, not proof of consent. (The
+server-parsed hand-off to an agent is stricter: when it is set to ask first, it
+checks that your very next reply, within 90 seconds, is a yes or a no.)
 
-The authorisation is deliberately narrow. It is tied to the exact argument that
-was refused, so approving one message does not approve a different one, and it
+The gate covers calls through the tool dispatcher only. Server-parsed reminder
+and memory commands act directly, so do not rely on `VOICE_CONFIRM_TOOLS` for
+those. The authorisation is deliberately narrow, but it binds only the tool name
+and its primary argument; other parameters of a multi-parameter tool are not
+compared on the retry. It is tied to the refused primary argument, so approving one message does not approve a different one, and it
 is **used once** — an immediate repeat is refused again. Nothing is confirmed
 that was not refused first, and `confirm_action` itself is never gated.
 
-**Nothing is gated by default.** With `VOICE_CONFIRM_TOOLS` unset, no tool
-requires confirmation and `confirm_action` is not even offered to the model, so
-this costs nothing until you ask for it. `VOICE_CONFIRM_TOOLS=off` disables the
+**No built-in tool is gated by default.** With `VOICE_CONFIRM_TOOLS` unset, no
+tool requires confirmation unless a drop-in you installed declares
+`CONSEQUENTIAL = True` (that opts it in automatically); with neither,
+`confirm_action` is not even offered to the model, so this costs nothing until
+you ask for it. `VOICE_CONFIRM_TOOLS=off` disables the
 mechanism outright, including for drop-ins that declare themselves consequential.
 
 ## STT backends
@@ -583,9 +710,12 @@ mechanism outright, including for drop-ins that declare themselves consequential
 changes if you never touch `--stt`.
 
 `remote-transcription` is an **opt-in** backend for any server implementing
-OpenAI's `POST /v1/audio/transcriptions` protocol (a Whisper-API server,
-OpenAI itself, ...), so the speech-to-text model can live on another machine
-and the pipeline host only makes HTTP calls. Point
+OpenAI's `POST /v1/audio/transcriptions` protocol (a Whisper-API server, ...),
+so the speech-to-text model can live on another machine and the pipeline host
+only makes HTTP calls. The client sends no API key, so the server must accept
+unauthenticated requests (or sit behind a trusted proxy that adds the
+credential); a key-checking hosted service does not work directly. Give the
+server root without `/v1`: the client appends `/v1/audio/transcriptions`. Point
 `--remote_transcription_base_url` at such a server and pass
 `--stt remote-transcription`:
 
@@ -626,12 +756,16 @@ the STT server comes up later.
 
 ## TTS backends
 
-`pocket` is the default and requires nothing beyond what SETUP.md step 0
-already lists — nothing here changes if you never touch `--tts`.
+`pocket` is the recommended CPU backend (every runbook command passes `--tts pocket`; the
+framework's own default for `--tts` is `qwen3`) and requires nothing beyond what SETUP.md
+step 0 already lists.
 
 `remote-speech` is an **opt-in** backend for any server implementing OpenAI's
 `POST /v1/audio/speech` protocol — defined by that protocol, not by any
-particular piece of hardware; OpenAI itself qualifies too. Point
+particular piece of hardware. The client sends no API key, so the server must accept
+unauthenticated requests (or sit behind a trusted proxy that adds the credential); a
+hosted, key-checking service such as OpenAI's does not work directly. Give the server
+root without `/v1`: the client appends `/v1/audio/speech`. Point
 `--remote_speech_base_url` at such a server and pass `--tts remote-speech`;
 `pocket` stays installed underneath it as an **automatic, never-silent
 fallback** — an unreachable, erroring, empty, truncated, or too-slow remote
@@ -667,6 +801,17 @@ it is set), and `--remote_speech_runon_chars_per_s <n>` (run-on guard, off at 0:
 audio longer than `2 + len(text)/n` seconds is cut where it stands once audio has
 started playing, with no `pocket` replay and no circuit-breaker failure; if
 nothing has played yet, it falls back to `pocket` like any failed synthesis).
+
+There is no total-duration cap: a healthy stream of any length plays to the end
+(`--remote_speech_max_duration_s` is accepted but ignored). A stalled stream ends
+instead -- no audio for `--remote_speech_read_timeout_s`, or audio more than
+`--remote_speech_stall_lag_s` (default 10) behind real time -- cleanly once audio has
+played (no `pocket` replay), or via `pocket` if nothing has played yet.
+
+| Flag | What it does |
+|---|---|
+| `--remote_speech_style_channel {instructions,prefix}` | How the per-turn delivery style (and `--remote_speech_instructions`) reaches the server. `instructions` (default) sends the OpenAI `instructions` field. `prefix` is for servers whose style control lives in the text (VoxCPM2 on audio.cpp ignores `instructions`): the style is sent as a parenthesised description at the start of the input, `(warm, slow)Hello.`. From a per-turn note only the part after the last ` - ` is used; an operator value is used whole. Anything else is a startup error. |
+| `--remote_speech_extra_body '<json>'` | A JSON object merged verbatim into every request body, e.g. `'{"options": {"guidance_scale": 3.0, "num_inference_steps": 10}}'`. `model`, `input`, `voice`, `response_format`, `stream_format` and `instructions` are refused at startup. Empty (default): nothing added. |
 
 **The expression/prosody handle.** `remote-speech`'s `instructions` field is
 the reason this backend exists: unlike `pocket` (good default prosody, no
@@ -708,7 +853,9 @@ The cockpit does not assume anything about which TTS backend you run — it
 | `can_clone` | `false` | whether the **Advanced — custom voice** panel is shown |
 | `accepts_instructions` | `true` | whether `instructions` is transmitted at all |
 
-A bare `["jean", "alba"]` array works too; `voices` is parsed liberally.
+The reply must be a JSON object. `voices` is parsed liberally: either
+objects like those above or plain names, `{"voices": ["jean", "alba"]}` (a
+top-level bare array is ignored).
 
 Serving none of this is fine — the endpoint is optional and a server that
 doesn't answer simply gets the defaults above. But a server that *does* answer
@@ -722,13 +869,19 @@ message you can act on.
 The settings panel's **Advanced — custom voice** section lets you add your own
 voices to the dropdown: record 10–30 seconds of speech in the browser, or
 upload a clip (`.wav`, `.aiff`, `.flac`, `.ogg`, `.mp3` — not `.webm`/`.m4a`;
-convert those first). The server builds a pocket-tts voice state from it once
+convert those first). With the default pocket-tts voice the sample stays on your
+machine. If you use a remote speech server with voice design enabled
+(`VOICE_DESIGN_TOOLS`, on by default for that backend), the recording is sent to
+that server instead, and the cloning panel is shown whatever `can_clone` says:
+check its retention policy and get the speaker's consent first, or set
+`VOICE_DESIGN_TOOLS=off`. For pocket-tts, the server builds a voice state from it once
 (a few seconds of CPU), stores it under `VOICE_CLONE_DIR`
 (default `~/speech-to-speech/voices/`, safe across framework reinstalls), and
 the voice appears in the dropdown on every connected client. Switching voices
 speaks a short audition sample so you hear the result immediately
-(`VOICE_AUDITION_TEXT`, set to `off` to disable). Clips longer than 30 seconds
-are truncated to the first 30. Clean audio matters: background noise, echo,
+(`VOICE_AUDITION_TEXT`, set to `off` to disable). The browser stops recording at 30 seconds;
+uploads are limited to 25 MiB and 120 seconds of decoded audio, and pocket-tts
+truncates a sample to its first 30 seconds (a remote server applies its own limits). Clean audio matters: background noise, echo,
 and compression artifacts become part of the cloned voice, so record somewhere
 quiet (Kyutai recommends cleaning the sample first — e.g. Adobe's free
 [Enhance Speech](https://podcast.adobe.com/en/enhance)).
@@ -771,21 +924,47 @@ place every time.
 
 **Where your location goes from there — read this before turning it on:**
 
-- **OpenStreetMap's Nominatim service.** To turn coordinates into a place
-  name, the voice server sends them to
-  `https://nominatim.openstreetmap.org/reverse` (`patches/phone_context.py`).
-- **Open-Meteo**, when `get_weather` runs without a place named: the stored
-  coordinates go to `https://api.open-meteo.com/v1/forecast`.
-- **The active brain.** Every request carries an ambient line with the
-  resolved place name and local time, to whichever brain is currently
-  active — including a remote/cloud brain, if that's what you've selected
-  in the Brain panel.
+- **Local map lookups are offline.** When `VOICE_PLACES_DB` is set, reverse
+  geocoding and nearby searches use that local database and make no map
+  service request. Without the database, Nominatim is disabled unless
+  `VOICE_NOMINATIM_FALLBACK=on`; that fallback sends coordinates rounded to
+  three decimals. Ratings, reviews and lookups the local map cannot answer
+  may go to an online search (see *Nearby places* below: Brave receives
+  coordinates rounded to two decimals; the web-search fallback can receive the
+  query and the town name).
+- **Open-Meteo**, when `get_weather` runs without a named place: phone
+  coordinates are rounded to two decimals (about 1 km) before they are sent to
+  `https://api.open-meteo.com/v1/forecast`. A configured home location is sent
+  at the precision you configured it.
+- **The active brain.** The ambient town line and nearby results are added
+  only for a brain marked `"local": true` in `brains.json`; a brain without
+  that flag still receives your local time and timezone. Nearby uses a phone
+  fix only while its sending client is connected and for ten minutes after
+  disconnect; ambient context and weather use the 30-minute rule below.
+- **A fallback brain can see more.** If a request fails over to a fallback
+  brain (the `"fallback"` note in the brain section), the fallback receives a copy of
+  the original request. A fallback marked `"local": true` gets all of it. For other
+  fallbacks the filter removes memory and memory tools, but your town or
+  approximate coordinates, calendar answers, reminder text, nearby results and the conversation itself
+  are still in that copy. Use a trusted local fallback for private
+  conversations, or set `VOICE_FALLBACK_BRAIN=off`.
+- **Switching brains does not wipe device threads.** Changing brains resets the shared
+  chat, but a device with its own persona keeps its separate conversation, including
+  anything private already spoken or returned by tools. Reset each such device's thread
+  before switching to an untrusted endpoint, or restart the pipeline. The local-only
+  rules govern new lookups, not what a thread already holds.
+- **The `"local": true` flag is trusted, not checked.** Town, calendar,
+  reminders and nearby results key off the registry entry marked active, which
+  is not necessarily the endpoint on the pipeline's command line. Keep the
+  entry the pipeline starts on in step with its `--responses_api_base_url`
+  and `--model_name`.
 
-If that matters to you, leave it off, or set `VOICE_PHONE_CONTEXT=off` on
-the server.
+Set `VOICE_PHONE_CONTEXT=off` on the server and this pipeline ignores phone-context updates; the browser still sends them (to whatever socket it is pointed at) until you switch sharing off in the settings panel.
 
 Location updates are throttled client-side (moved >100m or 5+ minutes since
-the last send) and expire server-side after 30 minutes of staleness. Denying
+the last send). Ambient context and weather expire 30 minutes after the last accepted
+phone-context update; battery and timezone updates count as updates and can
+extend that interval. Nearby places use the connected-client rule above. Denying
 the browser's location permission prompt turns the toggle back off. Set
 `VOICE_PHONE_CONTEXT=off` on the server to disable the feature entirely,
 regardless of what any client has toggled.
@@ -793,6 +972,73 @@ regardless of what any client has toggled.
 Any browser works — a phone gives GPS-grade accuracy, a desktop typically
 falls back to coarser IP/network-based geolocation, which is still useful for
 timezone/weather purposes.
+
+## Nearby places: how it works and trade-offs
+
+Nearby lookups use the local OpenStreetMap database first. They usually return
+in about 0.1 seconds and keep the phone's location on your own server; category tags and opening
+hours make the nearest open cafe, pharmacy, fuel stop, or park precise. The
+map has no ratings or reviews and may miss small or newly opened businesses.
+Its extract date appears in the cockpit, where **Update maps** starts an
+atomic refresh. Google Maps offline areas cannot be reused by Patchbay.
+
+When the local map has no match, or you ask for the best rated places or
+reviews, Patchbay can use Brave Place Search if `BRAVE_SEARCH_API_KEY` is set.
+It sends coordinates rounded to two decimals (about 1 km) and can return
+ratings, review counts, and current place details; API use may incur cost under
+your Brave plan. Without a key, Patchbay falls back to its existing DuckDuckGo
+web search using your question and the town name from the local map, never coordinates. Web
+results are less structured and may be less reliable for nearby businesses.
+Answers from either online source begin **“From the web:”**.
+
+## Picture generation: how it works and trade-offs
+
+An explicit request to make, draw, paint, or generate an image starts the
+optional `make_picture` tool on the configured image server. The voice reply
+confirms the job while it runs, and the finished image appears in the cockpit
+and connected clients. Generation needs a separately configured image service
+and its compute capacity; speed and cost depend on that service. The server
+receives the picture prompt. **“Show me a picture of …”** uses the separate
+image search tool instead of generating a new image.
+
+## Reminders and lists: how it works and trade-offs
+
+Say "remind me at 2 to call Dana", "remind me in 20 minutes to check the oven", "remind me
+tomorrow morning to …", "what are my reminders", "cancel the oven reminder", or for the list "add
+milk to my list", "what's on my list", "check off milk". The server recognises these phrasings
+itself and carries them out before the model answers, so a small model that skips tool calls still
+sets the reminder; the model only says the result. Anything phrased differently goes to the model,
+which has the `reminder` and `todo_list` tools. A request with no time ("remind me to call Dana")
+is not saved: the assistant asks when.
+
+Reminders are stored on the server and survive restarts. Asked from a device that has its own
+device persona, a reminder belongs to that device and fires there; otherwise it is shared and goes
+to every connected client. When one is due the device gets a `reminder` message (a watch or desk
+display shows it), a card if it has a screen, and, when nobody is talking, the assistant says
+"Reminder: …" in that device's voice. A device that is offline gets it as soon as it reconnects,
+marked as missed. A device that sleeps can wake itself: the server sends each device its upcoming
+reminders so it can set its own alarm (see `docs/contracts/ws-client-protocol.md`).
+
+Trade-offs: times are understood in one time zone (`VOICE_REMINDERS_TZ`); "at 2" means the next
+2:00 that is not between 1 and 6 AM; there are no repeating reminders and one list, not several
+named ones. Items are split on commas ("milk, eggs and bread" is three), so "mac and cheese" stays
+one item, and so does "milk and eggs" said without a pause. A cancel or check-off acts only when
+every word you said is in one reminder or item; otherwise the assistant asks which one. The spoken
+alert waits until no one is talking and no answer is in progress (it never interrupts), and plays
+on every connected client, because reply audio is shared. Anything that would read reminder or list
+texts back (listing, cancelling, checking off) is refused on a cloud brain unless
+`VOICE_REMINDERS_CLOUD=on`; adding works everywhere.
+
+## Answer cards: how it works and trade-offs
+
+When the server answers the weather where you are, your calendar (today, tomorrow, next) or a
+reminder or list request, a client with a screen also gets a small card: the temperature with high,
+low and a condition symbol; the next event's time and title; the reminder's time and text. Cards are
+drawn on the server (Pillow), black with large text so they read at a glance on a small round
+AMOLED, and sized for the client's declared screen (round screens keep everything inside the
+circle). Only the client that asked gets one, and only if its hello says it can show images; mirror
+clients get a copy. The spoken answer is the same with or without a card. A weather tool that
+replaces the built-in `get_weather` produces no card.
 
 ## Install as an app
 
@@ -809,7 +1055,7 @@ this project.
   which is why this is the easiest way to try it on the same machine the
   server runs on.
 
-A plain `http://` LAN address (e.g. `http://192.0.2.50:8770`) is **not** a
+A plain `http://` address on another device's LAN hostname is **not** a
 secure context, so install won't be offered there — this is a browser
 restriction, not something this app can opt out of. If you want to install
 on a phone or tablet over your LAN, put a reverse proxy with a trusted
@@ -833,9 +1079,10 @@ warning either).
   native APK wrapping a WebView (or a TWA-style shell) pointed at your
   cockpit's URL; that's outside what a PWA manifest can do.
 
-Once installed, an update banner appears in the **service panel** (the gear
-icon) whenever a newer `index.html` is deployed and you're still on the old
-one — click it to reload onto the new version. The service worker itself
+Once installed, an update control appears in the **service panel** (the gear
+icon) when the browser finds a newer service worker (`sw.js`) waiting — click it to
+reload onto the new version. A change to `index.html` alone shows up on the next
+successful online navigation or reload. The service worker itself
 (`webclient/sw.js`) never caches dynamic state (brain/config/HA endpoints) and
 serves the shell network-first, so an offline load only ever shows the last
 version you actually had open, never something stale served in place of a
@@ -845,10 +1092,11 @@ live connection.
 
 Run the suite in the framework's venv — the patch modules import its
 packages (`httpx`, `numpy`, `openai`, `pydantic`), so the system `python3`
-cannot collect them. From the repo root:
+cannot collect them. `pytest-timeout` fails any single test that runs past
+300 s (set in `pytest.ini`) instead of letting a hung test run forever. From the repo root:
 
 ```bash
-~/speech-to-speech-main/.venv/bin/pip install pytest
+~/speech-to-speech-main/.venv/bin/pip install pytest pytest-timeout
 ~/speech-to-speech-main/.venv/bin/python3 -m pytest patches/ examples/ webclient/ -q
 ```
 
@@ -902,8 +1150,6 @@ This project borrows ideas as well as code, and gladly says so:
 
 - [`speakrail/speakrail`](https://github.com/speakrail/speakrail) (Apache-2.0) — the lexical backchannel test (a short reply over the assistant tiled entirely from acknowledgement phrases), reimplemented in `patches/backchannel.py`; the duck-then-decide barge-in design it pairs with.
 - [`huggingface/speech-to-speech`](https://github.com/huggingface/speech-to-speech) (Apache-2.0) — the STT/LLM/TTS pipeline this cockpit drives.
-- [`met4citizen/TalkingHead`](https://github.com/met4citizen/TalkingHead) + HeadAudio by Mika Suominen (MIT) — the 3D avatar + audio-driven lip-sync approach, the ready-head roster, and the Blender avatar pipelines that shaped this project's avatar architecture.
-- Ready Player Me, AvatarSDK, Avaturn, VRoid Studio, and the MakeHuman/MPFB community — creators of the bundled example heads.
-- Classic visual-novel / Live2D-style talking portraits — the inspiration for the 2D still-image avatar path.
+- [`met4citizen/TalkingHead`](https://github.com/met4citizen/TalkingHead) + HeadAudio by Mika Suominen (MIT) — earlier releases shipped a 3D head built on them; it has been replaced by the character player.
 
-See `NOTICE` for full attribution and per-asset licensing.
+Patchbay's own code is MIT (`LICENSE`). Six files in `patches/` replace and modify framework source files and remain Apache-2.0 (`LICENSES/Apache-2.0.txt`, marked as modified in their headers). See `NOTICE` for attribution.

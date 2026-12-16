@@ -13,6 +13,10 @@ speech_to_speech package is not installed in this repo.
 
 from __future__ import annotations
 
+import os
+os.environ["VOICE_AGENT_NAMES"] = "Scout,Hermes"
+
+
 import importlib.util
 import sys
 import threading
@@ -103,6 +107,10 @@ def _make_cockpit(monkeypatch):
 
 def test_delegation_round_trip_returns_canned_result(monkeypatch, ref_server):
     cockpit = _make_cockpit(monkeypatch)
+    cockpit._delegation = {
+        "active": True, "task": "clean up the kitchen", "status": "running",
+        "started_ts": 1.0, "result": None, "steps": [],
+    }  # as delegate() leaves it
 
     cockpit._run_delegation("clean up the kitchen")
 
@@ -126,7 +134,7 @@ def test_permissions_list_open_surfaces_seeded_approval(monkeypatch, ref_server)
 def test_permissions_respond_allow_once_clears_the_approval(monkeypatch, ref_server):
     cockpit = _make_cockpit(monkeypatch)
     cockpit._poll_once()
-    approval_id = cockpit._permissions[0]["id"]
+    approval_id = cockpit.agent_prompts_frame()["items"][0]["id"]
 
     ok, message = cockpit.respond(approval_id, approve=True)
 
@@ -144,7 +152,7 @@ def test_permissions_respond_unknown_id_fails(monkeypatch, ref_server):
     ok, message = cockpit.respond("not-a-real-id", approve=True)
 
     assert ok is False
-    assert "not-a-real-id" in message
+    assert message == "unknown permission id"
 
 
 def test_messages_send_records_to_the_log(monkeypatch, ref_server):
@@ -152,7 +160,7 @@ def test_messages_send_records_to_the_log(monkeypatch, ref_server):
 
     result = cockpit.send_message("on my way")
 
-    assert "Posted to your chat with Hermes" in result
+    assert "Posted to your chat with Scout" in result
     assert len(ref_server.state.sent_messages) == 1
     assert ref_server.state.sent_messages[0]["target"] == "example:1234567890"
     assert ref_server.state.sent_messages[0]["message"] == "on my way"

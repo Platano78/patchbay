@@ -1,0 +1,2 @@
+# One name per line, case-insensitive whole word. Keep your real deny file out of the repository
+# and point VOICE_LINE_BANK_DENY_FILE at it. This example ships empty on purpose.

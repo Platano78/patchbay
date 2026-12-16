@@ -76,6 +76,7 @@ def _isolate(monkeypatch):
     monkeypatch.setattr(vt, "_CONFIRM_REFUSED", None)
     monkeypatch.setattr(vt, "_CONFIRM_CONFIRMED", None)
     monkeypatch.setattr(vt, "_USER_UTTERANCES", 0)
+    vt.configure_memory(None)
     monkeypatch.setattr(vt, "_CONFIRM_REFUSED_AT", 0)
     yield
 
@@ -97,6 +98,20 @@ def _no_probe(monkeypatch):
 
 def _write_dropin(tmp_path, source=None):
     (tmp_path / "send_sms.py").write_text(source if source is not None else _DROPIN)
+
+
+def test_memory_tools_are_armed_only_when_local_memory_store_is_configured(monkeypatch, tmp_path):
+    from patches.memory_store import MemoryStore
+
+    _no_probe(monkeypatch)
+    store = MemoryStore(tmp_path / "memory.sqlite")
+    vt.configure_memory(store)
+    names = {tool["name"] for tool in vt.get_tool_defs()}
+    assert {"remember", "forget", "recall", "undo_memory"} <= names
+    vt.configure_memory(None)
+    names = {tool["name"] for tool in vt.get_tool_defs()}
+    assert not ({"remember", "forget", "recall", "undo_memory"} & names)
+    store.close()
 
 
 # ── default: empty set, nothing gated, confirm_action stays out of the catalog ──

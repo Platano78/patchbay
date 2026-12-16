@@ -350,7 +350,7 @@ def engine_service():
 
 
 def clip(pattern):
-    d = os.environ.get("TYGER_CLIPS", "/models/scratch/tyger/clips")
+    d = os.environ.get("TYGER_CLIPS", "tyger_clips")
     hits = sorted(glob.glob(os.path.join(d, pattern)))
     if not hits:
         pytest.skip(f"local clips absent ({d}/{pattern}); set TYGER_CLIPS")

@@ -1,0 +1,5 @@
+{"v": 1, "engine": "fixture.wasm", "default": "ring",
+ "characters": [
+  {"id": "sq", "name": "Square", "kind": 1, "file": "raster.fx", "accent": "#66ccff", "match": ["square"]},
+  {"id": "ring", "name": "Ring", "kind": 3, "file": "vec.fx", "accent": "#ffcc66", "match": ["ring person"]}
+ ]}

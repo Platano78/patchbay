@@ -97,6 +97,8 @@ class StubControlServer:
         self.port = None
         self.text_msgs = []
         self.binary_frames = 0
+        self.binary_payloads = []
+        self.tyger = False
         self.reject_permissions = False  # answer permission_respond with config_ack{ok:false}
         self.ack_payload = None  # body of the config_ack{ok:true} a config_set gets back
         self.wake_enabled = False  # mirrors the last wakeword_state this stub sent
@@ -118,6 +120,7 @@ class StubControlServer:
             async for msg in ws:
                 if isinstance(msg, (bytes, bytearray)):
                     self.binary_frames += 1
+                    self.binary_payloads.append(bytes(msg))
                     if not self.frame_log or self.frame_log[-1] != "b":
                         self.frame_log.append("b")
                     continue
@@ -192,6 +195,8 @@ class StubControlServer:
             frame["overlap_observe"] = True
         if self.barge_cancel:
             frame["barge_cancel"] = True
+        if self.tyger:
+            frame["tyger"] = True
         return frame
 
     def send_audio(self, seconds):
@@ -216,20 +221,20 @@ class StubControlServer:
 def _webclient_temp_root(tmp_path_factory):
     """A disposable, copy-on-write webclient root — this is what
     `static_server` actually serves, so the real gitignored
-    `themes/local/`/`avatar/local/` are NEVER opened, moved, written to, or
+    `themes/local/` is NEVER opened, moved, written to, or
     deleted by anything in this suite (the previous mechanism did all four,
     and cost this developer real, unrecoverable local-only content twice).
 
     Every top-level entry in `HERE` is SYMLINKED into a fresh temp dir
-    (near-zero cost — no real file copying) except `themes/` and `avatar/`,
+    (near-zero cost — no real file copying) except `themes/` and `characters/`,
     which get REAL directories whose own children are individually
     symlinked except `local/` — left as a genuine, empty, throwaway
-    directory local_theme_dir/local_avatar_dir below read/write freely.
+    directory local_theme_dir/local_characters_dir below read/write freely.
     Absent by default, exactly like a fresh clone; each test's own
     os.makedirs(...)/_write(...) populates it, or doesn't, per scenario."""
     root = tmp_path_factory.mktemp("webclient_root")
     for name in os.listdir(HERE):
-        if name in ("themes", "avatar"):
+        if name in ("themes", "characters"):
             continue
         if name in ("persona-voices.json", "personas.json"):
             # An install-local seed file (see seedPersonaVoices in index.html): the real
@@ -237,7 +242,7 @@ def _webclient_temp_root(tmp_path_factory):
             # that assume none. Tests that need one write it into this temp root.
             continue
         os.symlink(os.path.join(HERE, name), os.path.join(root, name))
-    for sub, local_name in (("themes", "local"), ("avatar", "local")):
+    for sub, local_name in (("themes", "local"), ("characters", "local")):
         sub_root = os.path.join(root, sub)
         os.makedirs(sub_root, exist_ok=True)
         real_sub_dir = os.path.join(HERE, sub)
@@ -697,6 +702,340 @@ def _open_settings(page):
         timeout=10000)
 
 
+def test_memory_panel_sends_memory_api_messages(client):
+    page, server = client
+    _open_settings(page)
+    server.send({"type": "config_state", **CONFIG_STATE,
+                 "memory": {"enabled": True, "gate": "on", "core_chars": 12, "core_cap": 3200, "counts": {}}})
+    assert page.locator("#memoryGroup").count() == 1
+    page.locator("#memoryGroup > summary").click()
+    page.wait_for_function("() => document.querySelector('#memoryGroup').open")
+    page.locator("#memoryAddText").fill("Owner likes the Mets")
+    page.locator("#memoryAddTier").select_option("core")
+    page.locator("#memoryAddBtn").click()
+    page.wait_for_timeout(100)
+    outgoing = server.text_msgs
+    assert any(message.get("type") == "memory_list" for message in outgoing)
+    add = next(message for message in outgoing if message.get("type") == "memory_add")
+    assert add == {"type": "memory_add", "text": "Owner likes the Mets", "tier": "core"}
+
+
+LONG_CORE = ("A household member has a severe peanut allergy, so never suggest recipes with peanuts "
+             "or peanut oil, and always mention the allergy when ordering food for the family.")
+MEMORY_LIST = {
+    "active": [
+        {"id": 1, "text": LONG_CORE, "tier": "core", "kind": "lasting", "source": "said", "created": 1764700000, "updated": 1764700000},
+        {"id": 2, "text": "Call me by my first name.", "tier": "core", "kind": "style", "source": "panel", "created": 1764600000, "updated": 1764600000},
+        {"id": 3, "text": "Favourite team is the Mets <img src=x onerror=window.__pwn=1>", "tier": "fact", "kind": "lasting", "source": "model", "created": 1764500000, "updated": 1764500000},
+        {"id": 4, "text": "Prefers tea in the evening.", "tier": "fact", "kind": "lasting", "source": "extract", "created": 1764400000, "updated": 1764400000},
+    ],
+    "suggested": [],
+    "history": [
+        {"id": 5, "text": "Old gym schedule: Tuesdays.", "tier": "fact", "kind": "lasting", "source": "panel", "created": 1764300000,
+         "updated": 1764350000, "ended": "forgotten"},
+    ],
+    "changes": [
+        {"id": 9, "ts": 1764700000, "memory_id": 1, "action": "add", "before": None, "after": LONG_CORE, "source": "said"},
+    ],
+}
+MEMORY_STATE = {"enabled": True, "gate": "on", "core_chars": 120, "core_cap": 3200, "counts": {}}
+
+
+def _memory_open(page, server, listing=None):
+    """Open Settings > Memory and feed the stub memory_list result."""
+    _open_settings(page)
+    server.send({"type": "config_state", **CONFIG_STATE, "memory": MEMORY_STATE})
+    page.locator("#memoryGroup > summary").click()
+    page.wait_for_function("() => document.querySelector('#memoryGroup').open")
+    server.send({"type": "config_ack", "ok": True, "memory": MEMORY_STATE,
+                 "memory_result": listing or MEMORY_LIST})
+    page.wait_for_selector("#memoryGroup .memCard", timeout=5000)
+
+
+def _memory_msgs(server, kind):
+    return [m for m in server.text_msgs if m.get("type") == kind]
+
+
+def test_memory_cards_show_full_text_badge_source_and_date(client):
+    page, server = client
+    page.set_viewport_size({"width": 360, "height": 640})
+    _memory_open(page, server)
+    card = page.locator('#memoryAboutList .memCard[data-id="1"]')
+    assert card.locator(".memText").text_content() == LONG_CORE
+    box = card.locator(".memText").evaluate(
+        "e => ({sw: e.scrollWidth, cw: e.clientWidth, sh: e.scrollHeight, ch: e.clientHeight, h: e.getBoundingClientRect().height})")
+    assert box["sw"] <= box["cw"] and box["sh"] <= box["ch"] + 1, box   # wraps, nothing clipped
+    assert box["h"] > 30, box                                            # more than one line at 360 px
+    assert card.locator(".memBadge").text_content().strip() == "Core"
+    assert "You said it" in card.locator(".memMeta").text_content()
+    assert "2025" in card.locator(".memMeta").text_content() or "2026" in card.locator(".memMeta").text_content()
+    fact = page.locator('#memoryAboutList .memCard[data-id="3"]')
+    assert fact.locator(".memBadge").text_content().strip() == "Fact"
+    assert "Auto-saved" in fact.locator(".memMeta").text_content()
+    assert "Auto-saved" in page.locator('#memoryAboutList .memCard[data-id="4"] .memMeta').text_content()
+    assert "Panel" in page.locator('#memoryStyleList .memCard[data-id="2"] .memMeta').text_content()
+    # textContent only: markup in a memory is shown as text, never parsed
+    assert "<img" in fact.locator(".memText").text_content()
+    assert page.locator("#memoryGroup img").count() == 0
+    assert page.evaluate("() => window.__pwn") is None
+
+
+def test_memory_sections_counts_budget_and_collapsed_groups(client):
+    page, server = client
+    _memory_open(page, server)
+    assert page.locator("#memoryStyleCount").text_content().strip() == "1"
+    assert page.locator("#memoryAboutCount").text_content().strip() == "3"
+    assert page.locator("#memoryHistoryCount").text_content().strip() == "1"
+    assert page.locator("#memoryChangesCount").text_content().strip() == "1"
+    assert "120" in page.locator("#memoryBudget").text_content()
+    assert "3200" in page.locator("#memoryBudget").text_content()
+    order = page.evaluate("""() => [...document.querySelectorAll('#memoryGroup .memSection')].map(e => e.id)""")
+    assert order.index("memorySecStyle") < order.index("memorySecAbout") < order.index("memorySecNow") \
+        < order.index("memorySecSuggested") < order.index("memorySecHistory") < order.index("memorySecChanges")
+    for name in ("History", "Changes"):
+        toggle = page.locator(f"#memory{name}Toggle")
+        assert toggle.get_attribute("aria-expanded") == "false"
+        assert not page.locator(f"#memory{name}List").is_visible()
+    page.locator("#memoryHistoryToggle").click()
+    assert page.locator("#memoryHistoryToggle").get_attribute("aria-expanded") == "true"
+    assert "Old gym schedule" in page.locator("#memoryHistoryList").text_content()
+    page.locator("#memoryChangesToggle").click()
+    assert LONG_CORE in page.locator("#memoryChangesList").text_content()
+    # Suggested stays visible and says so when empty; empty Right now is hidden
+    assert page.locator("#memorySecSuggested").is_visible()
+    assert "Nothing waiting" in page.locator("#memorySuggestedList").text_content()
+    assert not page.locator("#memorySecNow").is_visible()
+    server.send({"type": "config_ack", "ok": True, "memory": MEMORY_STATE,
+                 "memory_result": {**MEMORY_LIST, "suggested": [
+                     {"id": 77, "text": "Likes jazz.", "tier": "fact", "kind": "lasting", "source": "extract", "created": 1764700000}]}})
+    page.wait_for_function("() => document.querySelector('#memorySuggestedList').textContent.includes('Likes jazz.')", timeout=3000)
+    assert "Nothing waiting" not in page.locator("#memorySuggestedList").text_content()
+
+
+def test_memory_inline_edit_round_trip_and_cancel(client):
+    page, server = client
+    _memory_open(page, server)
+    card = page.locator('#memoryAboutList .memCard[data-id="4"]')
+    card.get_by_role("button", name="Edit").click()
+    area = card.locator("textarea")
+    assert area.input_value() == "Prefers tea in the evening."
+    area.fill("Prefers herbal tea in the evening.")
+    card.get_by_role("button", name="Save").click()
+    page.wait_for_timeout(100)
+    assert _memory_msgs(server, "memory_edit") == [
+        {"type": "memory_edit", "id": 4, "text": "Prefers herbal tea in the evening.", "tier": "fact", "kind": "lasting"}]
+    # cancel sends nothing and restores the text
+    card2 = page.locator('#memoryStyleList .memCard[data-id="2"]')
+    card2.get_by_role("button", name="Edit").click()
+    card2.locator("textarea").fill("changed my mind")
+    card2.get_by_role("button", name="Cancel").click()
+    assert card2.locator("textarea").count() == 0
+    assert card2.locator(".memText").text_content() == "Call me by my first name."
+    assert len(_memory_msgs(server, "memory_edit")) == 1
+
+
+def test_memory_change_tier_sends_edit_with_same_text(client):
+    page, server = client
+    _memory_open(page, server)
+    assert page.locator('#memoryStyleList .memCard[data-id="2"]').get_by_role("button", name="Make fact").count() == 0
+    page.locator('#memoryAboutList .memCard[data-id="1"]').get_by_role("button", name="Make fact").click()
+    page.locator('#memoryAboutList .memCard[data-id="4"]').get_by_role("button", name="Make core").click()
+    page.wait_for_timeout(100)
+    assert _memory_msgs(server, "memory_edit") == [
+        {"type": "memory_edit", "id": 1, "text": LONG_CORE, "tier": "fact", "kind": "lasting"},
+        {"type": "memory_edit", "id": 4, "text": "Prefers tea in the evening.", "tier": "core", "kind": "lasting"}]
+
+
+def test_memory_forget_undo_and_restore_messages(client):
+    page, server = client
+    _memory_open(page, server)
+    assert not page.locator("#memoryNotice").is_visible()
+    page.locator('#memoryAboutList .memCard[data-id="4"]').get_by_role("button", name="Forget").click()
+    page.wait_for_timeout(100)
+    assert _memory_msgs(server, "memory_forget") == [{"type": "memory_forget", "id": 4}]
+    server.send({"type": "config_ack", "ok": True, "memory": MEMORY_STATE, "memory_result": {"changed": True}})
+    page.wait_for_selector("#memoryNotice", state="visible", timeout=3000)
+    page.locator("#memoryNoticeUndo").click()
+    page.wait_for_timeout(100)
+    assert _memory_msgs(server, "memory_undo") == [{"type": "memory_undo"}]
+    page.locator("#memoryHistoryToggle").click()
+    page.locator('#memoryHistoryList .memCard[data-id="5"]').get_by_role("button", name="Restore").click()
+    page.wait_for_timeout(100)
+    assert _memory_msgs(server, "memory_restore") == [{"type": "memory_restore", "id": 5}]
+    assert page.locator('#memoryHistoryList .memCard[data-id="5"] .memEdit').count() == 0
+
+
+def test_memory_search_filters_cards_and_counts(client):
+    page, server = client
+    _memory_open(page, server)
+    page.locator("#memorySearch").fill("PEANUT")
+    assert page.locator("#memoryAboutList .memCard").count() == 1
+    assert page.locator("#memoryStyleList .memCard").count() == 0
+    assert page.locator("#memoryAboutCount").text_content().strip() == "1 of 3"
+    assert not page.locator("#memorySecStyle").is_visible()     # nothing matched, so the group hides
+    page.locator("#memorySearch").fill("")
+    assert page.locator("#memoryAboutList .memCard").count() == 3
+
+
+def test_memory_panel_fits_360x640_with_44px_targets(client):
+    import os
+    page, server = client
+    page.set_viewport_size({"width": 360, "height": 640})
+    _memory_open(page, server)
+    page.locator("#memoryHistoryToggle").click()
+    small = page.evaluate("""() => [...document.querySelectorAll('#memoryGroup button, #memoryGroup select, #memoryGroup input')]
+        .filter(e => e.offsetParent !== null)
+        .map(e => [e.id || e.className || e.tagName, e.getBoundingClientRect()])
+        .filter(([n, r]) => r.height < 43.5 || r.width < 43.5).map(([n]) => n)""")
+    assert small == [], f"tap targets under 44px: {small}"
+    over = page.evaluate("""() => [...document.querySelectorAll('#memoryGroup *')].filter(e => e.offsetParent !== null &&
+        e.getBoundingClientRect().right > document.documentElement.clientWidth + 1).map(e => e.className || e.tagName)""")
+    assert over == [], f"overflowing the 360px viewport: {over}"
+    assert page.evaluate("() => document.documentElement.scrollWidth <= 360")
+    shots = os.environ.get("PB_MEMORY_SHOT_DIR")
+    if shots:
+        os.makedirs(shots, exist_ok=True)
+        page.locator("#memoryGroup .memBudget").scroll_into_view_if_needed()
+        page.screenshot(path=os.path.join(shots, "memory-panel-360x640.png"))
+        page.locator("#memorySecAbout").scroll_into_view_if_needed()
+        page.screenshot(path=os.path.join(shots, "memory-panel-360x640-facts.png"))
+
+
+S38_LIST = {
+    "active": [
+        {"id": 1, "text": "The owner likes blunt, honest answers.", "tier": "core", "kind": "style", "valid_until": None,
+         "evidence": "I want you to be honest with me", "source": "said", "created": 1764700000, "updated": 1764700000,
+         "supersedes": None, "replaces_text": None, "ended": None},
+        {"id": 2, "text": "The owner has a peanut allergy.", "tier": "core", "kind": "lasting", "valid_until": None,
+         "evidence": None, "source": "panel", "created": 1764600000, "updated": 1764600000,
+         "supersedes": None, "replaces_text": None, "ended": None},
+        {"id": 3, "text": "The owner is staying in Denver this week.", "tier": "fact", "kind": "temporary",
+         "valid_until": 1796468400, "evidence": "I'm in Denver this week", "source": "extract", "created": 1764500000,
+         "updated": 1764500000, "supersedes": None, "replaces_text": None, "ended": None},
+        {"id": 4, "text": "The owner prefers tea in the evening.", "tier": "fact", "kind": "lasting", "valid_until": None,
+         "evidence": None, "source": "model", "created": 1764400000, "updated": 1764400000,
+         "supersedes": None, "replaces_text": None, "ended": None},
+    ],
+    "suggested": [
+        {"id": 10, "text": "The owner lives in Boulder.", "tier": "fact", "kind": "lasting", "valid_until": None,
+         "evidence": "we moved to Boulder", "source": "extract", "created": 1764700000, "updated": 1764700000,
+         "supersedes": 6, "replaces_text": "The owner lives in Denver.", "ended": None},
+        {"id": 11, "text": "The owner plays chess.", "tier": "fact", "kind": "lasting", "valid_until": None,
+         "evidence": None, "source": "extract", "created": 1764700000, "updated": 1764700000,
+         "supersedes": None, "replaces_text": None, "ended": None},
+    ],
+    "history": [
+        {"id": 20, "text": "Old gym schedule: Tuesdays.", "tier": "fact", "kind": "lasting", "valid_until": None, "evidence": None,
+         "source": "panel", "created": 1764300000, "updated": 1764350000, "supersedes": None, "replaces_text": None, "ended": "forgotten"},
+        {"id": 21, "text": "The owner is on a trip to Austin.", "tier": "fact", "kind": "temporary", "valid_until": 1764000000, "evidence": None,
+         "source": "extract", "created": 1763900000, "updated": 1764000001, "supersedes": None, "replaces_text": None, "ended": "expired"},
+        {"id": 22, "text": "The owner likes opera.", "tier": "fact", "kind": "lasting", "valid_until": None, "evidence": None,
+         "source": "extract", "created": 1763800000, "updated": 1763800100, "supersedes": None, "replaces_text": None, "ended": "dismissed"},
+    ],
+    "changes": [],
+}
+
+
+def test_memory_s38_groups_suggested_history_and_kind_control(client):
+    import os
+    page, server = client
+    page.set_viewport_size({"width": 390, "height": 844})
+    _memory_open(page, server, S38_LIST)
+    # five groups, each with its heading
+    heads = page.evaluate("() => [...document.querySelectorAll('#memoryGroup .memSection .memHead')].map(e => e.textContent.replace(/[0-9]+$/, '').trim())")
+    assert heads[:5] == ["How to talk to me", "About me", "Right now", "Suggested", "History"], heads
+    assert page.locator('#memoryStyleList .memCard[data-id="1"]').count() == 1
+    assert page.locator('#memoryAboutList .memCard[data-id="2"] .memBadge.core').count() == 1
+    assert page.locator('#memoryAboutList .memCard[data-id="4"] .memBadge.fact').count() == 1
+    now = page.locator('#memoryNowList .memCard[data-id="3"]')
+    assert re.search(r"until (Mon|Tue|Wed|Thu|Fri|Sat|Sun) [A-Z][a-z]{2} \d{1,2}", now.locator(".memBadge.until").text_content())
+    # temporary is always fact, style always core: no tier flip on those rows
+    assert now.get_by_role("button", name="Make core").count() == 0
+    assert page.locator('#memoryStyleList .memCard[data-id="1"]').get_by_role("button", name="Make fact").count() == 0
+    # editing a Right now row keeps its kind and evidence
+    now.get_by_role("button", name="Edit").click()
+    now.locator("textarea").fill("The owner is staying in Boulder this week.")
+    now.get_by_role("button", name="Save").click()
+    page.wait_for_timeout(100)
+    assert _memory_msgs(server, "memory_edit") == [{"type": "memory_edit", "id": 3, "text": "The owner is staying in Boulder this week.",
+        "tier": "fact", "kind": "temporary", "evidence": "I'm in Denver this week"}]
+    server.send({"type": "config_ack", "ok": True, "memory": MEMORY_STATE, "memory_result": S38_LIST})   # the server's re-list
+    page.wait_for_selector('#memoryNowList .memCard[data-id="3"] select', timeout=3000)
+    # evidence on every card that has it
+    assert page.locator('#memoryStyleList .memCard[data-id="1"] .memEvidence').text_content() == "You said: 'I want you to be honest with me'"
+    assert page.locator('#memoryAboutList .memCard[data-id="2"] .memEvidence').count() == 0
+    # suggested: replaces_text, Keep / Dismiss
+    changed = page.locator('#memorySuggestedList .memCard[data-id="10"]')
+    assert changed.locator(".memWould").text_content() == "would change: The owner lives in Denver."
+    assert page.locator('#memorySuggestedList .memCard[data-id="11"] .memWould').count() == 0
+    changed.get_by_role("button", name="Keep").click()
+    page.locator('#memorySuggestedList .memCard[data-id="11"]').get_by_role("button", name="Dismiss").click()
+    # history: reason on each card, Restore on each
+    page.locator("#memoryHistoryToggle").click()
+    for item_id, reason in ((20, "Forgotten"), (21, "Expired"), (22, "Dismissed")):
+        card = page.locator(f'#memoryHistoryList .memCard[data-id="{item_id}"]')
+        assert card.locator(".memBadge.ended").text_content() == reason
+        card.get_by_role("button", name="Restore").click()
+    # kind control sends memory_set_kind in the 2.7 shape
+    page.locator('#memoryAboutList .memCard[data-id="4"] select').select_option("temporary")
+    page.locator('#memoryNowList .memCard[data-id="3"] select').select_option("style")
+    page.wait_for_timeout(150)
+    assert _memory_msgs(server, "memory_confirm") == [{"type": "memory_confirm", "id": 10}]
+    assert _memory_msgs(server, "memory_dismiss") == [{"type": "memory_dismiss", "id": 11}]
+    assert [m["id"] for m in _memory_msgs(server, "memory_restore")] == [20, 21, 22]
+    assert _memory_msgs(server, "memory_set_kind") == [
+        {"type": "memory_set_kind", "id": 4, "kind": "temporary"},
+        {"type": "memory_set_kind", "id": 3, "kind": "style"}]
+    # search spans groups: evidence, replaces_text and history are searched too
+    page.locator("#memorySearch").fill("denver")
+    assert page.locator("#memoryNowList .memCard").count() == 1
+    assert page.locator("#memorySuggestedList .memCard").count() == 1
+    assert not page.locator("#memorySecStyle").is_visible()
+    page.locator("#memorySearch").fill("opera")
+    assert page.locator("#memoryHistoryList .memCard").count() == 1
+    page.locator("#memorySearch").fill("")
+    over = page.evaluate("""() => [...document.querySelectorAll('#memoryGroup *')].filter(e => e.offsetParent !== null &&
+        e.getBoundingClientRect().right > document.documentElement.clientWidth + 1).map(e => e.className || e.tagName)""")
+    assert over == [], over
+    shots = os.environ.get("PB_MEMORY_SHOT_DIR")
+    if shots:
+        os.makedirs(shots, exist_ok=True)
+        page.locator("#memoryGroup .memBudget").scroll_into_view_if_needed()
+        page.screenshot(path=os.path.join(shots, "panel-top.png"))
+        page.locator("#memorySecNow").scroll_into_view_if_needed()
+        page.screenshot(path=os.path.join(shots, "panel-now-suggested.png"))
+        page.locator("#memorySecHistory").scroll_into_view_if_needed()
+        page.screenshot(path=os.path.join(shots, "panel-history.png"))
+
+
+def test_memory_s38_empty_groups_hide_and_suggested_says_nothing_waiting(client):
+    import os
+    page, server = client
+    page.set_viewport_size({"width": 390, "height": 844})
+    only_lasting = {"active": [S38_LIST["active"][3]], "suggested": [], "history": [], "changes": [], "forgotten": []}
+    _memory_open(page, server, only_lasting)
+    for sec in ("Style", "Now", "History"):
+        assert not page.locator(f"#memorySec{sec}").is_visible(), sec
+    assert page.locator("#memorySecAbout").is_visible()
+    assert page.locator("#memorySecSuggested").is_visible()
+    assert page.locator("#memorySuggestedList").text_content().strip() == "Nothing waiting"
+    shots = os.environ.get("PB_MEMORY_SHOT_DIR")
+    if shots:
+        page.locator("#memorySecSuggested").scroll_into_view_if_needed()
+        page.screenshot(path=os.path.join(shots, "panel-empty-groups.png"))
+
+
+def test_memory_s38_older_server_without_kind_or_history_still_renders(client):
+    """A list from the pre-S38 server: no kind, no history, only `forgotten`."""
+    page, server = client
+    _memory_open(page, server, {"active": [{"id": 1, "text": "Likes tea.", "tier": "fact", "source": "panel", "created": 1764700000}],
+                                "forgotten": [{"id": 2, "text": "Old.", "tier": "fact", "source": "panel", "created": 1764700000}],
+                                "changes": []})
+    assert page.locator('#memoryAboutList .memCard[data-id="1"]').count() == 1
+    page.locator("#memoryHistoryToggle").click()
+    assert page.locator('#memoryHistoryList .memCard[data-id="2"] .memBadge.ended').text_content() == "Forgotten"
+
+
 def test_model_combo_renders_for_large_catalog_and_filters(client):
     """A 100+-model brain gets the searchable combobox, not a bare <select>,
     and typing narrows the visible options — the core fix for the NIM
@@ -1047,7 +1386,7 @@ def _drive_level_bus_burst(page, cdp, frames=LEVEL_BUS_BURST_FRAMES, mode="push"
 #
 # History: this was an absolute ms/frame table (instrument 4.5, hacker 5.0)
 # derived on the owner's fast box. On an idle 4-core i5-3210M the real code
-# measured 8.7 / 7.2ms/frame and failed every run; on the rig (Ryzen 9
+# measured 8.7 / 7.2ms/frame and failed every run; on a fast host (Ryzen 9
 # 7900X) the same table was loose enough to pass the planted regression
 # below at 4.2 / 3.9ms/frame.
 #
@@ -1058,7 +1397,7 @@ def _drive_level_bus_burst(page, cdp, frames=LEVEL_BUS_BURST_FRAMES, mode="push"
 # expensive consumers onto the #meterChrome-scoped --level-fast) should pull
 # it toward 1.0 -- re-derive these then.
 #
-# Ceilings, measured 2026-09-24, 8 runs per theme on each of the rig
+# Ceilings, measured 2026-09-24, 8 runs per theme on each of the fast host
 # (container, load <0.3) and the i5-3210M (otherwise idle):
 #
 #   theme        real code    planted regression
@@ -1220,7 +1559,7 @@ def test_level_bus_root_write_costs_more_than_element_scoped_write(browser, stat
 # conforming write should barely move either number.
 #
 # History: this was an absolute budget (0.5ms/frame recalc, 0.05 layout)
-# on the with-minus-without DIFFERENCE. On the rig (Ryzen 9 7900X) the
+# on the with-minus-without DIFFERENCE. On a fast host (Ryzen 9 7900X) the
 # negative control's deliberately expensive mount cost only 0.176 / 0.047
 # ms/frame -- under both -- so the gate could not fire on fast hardware;
 # a difference shrinks with the machine while an absolute budget doesn't.
@@ -1830,44 +2169,44 @@ def _saved(page):
 
 def test_persona_seed_merges_without_overwriting(browser, static_server, _webclient_temp_root):
     with _pseed(browser, static_server, _webclient_temp_root,
-                {"Glitch": "seed glitch", "Mine": "seed mine"},
+                {"Echo": "seed echo", "Mine": "seed mine"},
                 init_js="if(!localStorage.getItem('va-personas'))"
                         "localStorage.setItem('va-personas',JSON.stringify({'Mine':'user text','Other':'o'}));"
                 ) as (page, server):
-        page.wait_for_function("() => 'Glitch' in JSON.parse(localStorage.getItem('va-personas')||'{}')", timeout=10000)
-        assert _saved(page) == {"Glitch": "seed glitch", "Mine": "user text", "Other": "o"}
-        assert page.evaluate("() => [...document.getElementById('personaSelect').options].some(o => o.value === 'Glitch')")
+        page.wait_for_function("() => 'Echo' in JSON.parse(localStorage.getItem('va-personas')||'{}')", timeout=10000)
+        assert _saved(page) == {"Echo": "seed echo", "Mine": "user text", "Other": "o"}
+        assert page.evaluate("() => [...document.getElementById('personaSelect').options].some(o => o.value === 'Echo')")
 
 
 def test_persona_seed_applies_once_so_deleted_stays_deleted(browser, static_server, _webclient_temp_root):
-    with _pseed(browser, static_server, _webclient_temp_root, {"Glitch": "seed glitch"}) as (page, server):
-        page.wait_for_function("() => 'Glitch' in JSON.parse(localStorage.getItem('va-personas')||'{}')", timeout=10000)
+    with _pseed(browser, static_server, _webclient_temp_root, {"Echo": "seed echo"}) as (page, server):
+        page.wait_for_function("() => 'Echo' in JSON.parse(localStorage.getItem('va-personas')||'{}')", timeout=10000)
         page.click("#personaDisplay")
         page.wait_for_function("() => document.getElementById('personaGroup').open", timeout=10000)
-        page.select_option("#personaSelect", "Glitch")
+        page.select_option("#personaSelect", "Echo")
         page.once("dialog", lambda d: d.accept())
         page.click("#personaDeleteBtn")
-        assert "Glitch" not in _saved(page)
+        assert "Echo" not in _saved(page)
         page.reload()
         page.wait_for_function("() => ws && ws.readyState === 1", timeout=15000)
         page.wait_for_timeout(500)
-        assert "Glitch" not in _saved(page), "a deleted seeded persona came back though the file did not change"
+        assert "Echo" not in _saved(page), "a deleted seeded persona came back though the file did not change"
 
 
 def test_persona_seed_reapplies_when_file_changes(browser, static_server, _webclient_temp_root):
-    with _pseed(browser, static_server, _webclient_temp_root, {"Glitch": "v1"}) as (page, server):
-        page.wait_for_function("() => 'Glitch' in JSON.parse(localStorage.getItem('va-personas')||'{}')", timeout=10000)
-        page.evaluate("() => { const p = JSON.parse(localStorage.getItem('va-personas')); delete p.Glitch;"
+    with _pseed(browser, static_server, _webclient_temp_root, {"Echo": "v1"}) as (page, server):
+        page.wait_for_function("() => 'Echo' in JSON.parse(localStorage.getItem('va-personas')||'{}')", timeout=10000)
+        page.evaluate("() => { const p = JSON.parse(localStorage.getItem('va-personas')); delete p.Echo;"
                       " localStorage.setItem('va-personas', JSON.stringify(p)); }")
         with open(os.path.join(_webclient_temp_root, _PS), "w") as f:
-            f.write(json.dumps({"Glitch": "v2"}))
+            f.write(json.dumps({"Echo": "v2"}))
         page.reload()
-        page.wait_for_function("() => 'Glitch' in JSON.parse(localStorage.getItem('va-personas')||'{}')", timeout=10000)
-        assert _saved(page)["Glitch"] == "v2"
+        page.wait_for_function("() => 'Echo' in JSON.parse(localStorage.getItem('va-personas')||'{}')", timeout=10000)
+        assert _saved(page)["Echo"] == "v2"
 
 
 def test_persona_seed_garbage_is_ignored(browser, static_server, _webclient_temp_root):
-    for bad in ("not json at all", "[1, 2]", '"str"', '{"Glitch": 7, "E": ""}'):
+    for bad in ("not json at all", "[1, 2]", '"str"', '{"Echo": 7, "E": ""}'):
         with _pseed(browser, static_server, _webclient_temp_root, bad) as (page, server):
             page.wait_for_timeout(400)
             assert page.evaluate("() => localStorage.getItem('va-personas')") is None, bad
@@ -1876,8 +2215,8 @@ def test_persona_seed_garbage_is_ignored(browser, static_server, _webclient_temp
 def test_persona_seed_never_selects_applies_or_sends(browser, static_server, _webclient_temp_root):
     """Fresh install (Default selected, empty library) and a user who is mid-way through an edit:
     seeding must leave the select, the textarea and the active key alone, and send no config_set."""
-    with _pseed(browser, static_server, _webclient_temp_root, {"Glitch": "seed glitch"}) as (page, server):
-        page.wait_for_function("() => 'Glitch' in JSON.parse(localStorage.getItem('va-personas')||'{}')", timeout=10000)
+    with _pseed(browser, static_server, _webclient_temp_root, {"Echo": "seed echo"}) as (page, server):
+        page.wait_for_function("() => 'Echo' in JSON.parse(localStorage.getItem('va-personas')||'{}')", timeout=10000)
         page.wait_for_timeout(400)
         assert page.evaluate("() => document.getElementById('personaSelect').value") == "__default__"
         assert page.evaluate("() => document.getElementById('personaInput').value") == ""
@@ -1885,21 +2224,21 @@ def test_persona_seed_never_selects_applies_or_sends(browser, static_server, _we
         sent = [m for m in server.text_msgs if m.get("type") == "config_set" and "persona" in m]
         assert not sent, sent
     # Mid-session: a saved persona is selected and the user has a draft in the textarea.
-    with _pseed(browser, static_server, _webclient_temp_root, {"Glitch": "seed glitch"},
+    with _pseed(browser, static_server, _webclient_temp_root, {"Echo": "seed echo"},
                 init_js="if(!localStorage.getItem('va-personas'))"
                         "localStorage.setItem('va-personas',JSON.stringify({'Mine':'mine text'}));") as (page, server):
-        page.wait_for_function("() => 'Glitch' in JSON.parse(localStorage.getItem('va-personas')||'{}')", timeout=10000)
+        page.wait_for_function("() => 'Echo' in JSON.parse(localStorage.getItem('va-personas')||'{}')", timeout=10000)
         page.wait_for_timeout(400)
         page.evaluate("""async () => {
           document.getElementById('personaSelect').value = 'Mine';
           document.getElementById('personaInput').value = 'my draft';
           localStorage.setItem('va-persona-active', 'Mine');
-          const p = JSON.parse(localStorage.getItem('va-personas')); delete p.Glitch;
+          const p = JSON.parse(localStorage.getItem('va-personas')); delete p.Echo;
           localStorage.setItem('va-personas', JSON.stringify(p));
           localStorage.removeItem('va-personas-seeded');
           await seedPersonas();
         }""")
-        assert 'Glitch' in _saved(page)
+        assert 'Echo' in _saved(page)
         assert page.evaluate("() => document.getElementById('personaSelect').value") == "Mine"
         assert page.evaluate("() => document.getElementById('personaInput').value") == "my draft"
         assert page.evaluate("() => localStorage.getItem('va-persona-active')") == "Mine"
@@ -2367,13 +2706,13 @@ def test_camera_uses_saved_device(browser, static_server):
     assert not errors, f"uncaught page errors: {errors}"
 
 
-# ── Local overlay (themes/local, avatar/local): gitignored dirs that hold
-# encumbered/private skins and avatar modules, merged in at boot if present.
+# ── Local overlay (themes/local, characters/local): gitignored dirs that hold
+# encumbered/private skins and the installed character files, read at boot if present.
 # This developer's own clone has real, unrecoverable content there (see
 # .gitignore) — these fixtures point at the disposable directories inside
 # `_webclient_temp_root` (see that fixture, above `static_server`), never
 # the real ones. Zero writes/moves/deletes ever touch the real repo dirs;
-# only the temp root's own throwaway `themes/local`/`avatar/local` are
+# only the temp root's own throwaway `themes/local`/`characters/local` are
 # created, populated, or reset between tests.
 
 
@@ -2385,8 +2724,8 @@ def local_theme_dir(_webclient_temp_root):
 
 
 @pytest.fixture
-def local_avatar_dir(_webclient_temp_root):
-    path = os.path.join(_webclient_temp_root, "avatar", "local")
+def local_characters_dir(_webclient_temp_root):
+    path = os.path.join(_webclient_temp_root, "characters", "local")
     yield path
     shutil.rmtree(path, ignore_errors=True)
 
@@ -2398,9 +2737,9 @@ def _write(path, content):
 
 
 def _new_page(browser, static_server, server, extra_init="", console_records=None):
-    """A page pointed at the stub control server, avatar module loading
+    """A page pointed at the stub control server, character player loading
     disabled (not under test here) — same shape as the `client` fixture, but
-    self-contained so callers can write themes/local or avatar/local content
+    self-contained so callers can write themes/local or characters/local content
     on disk BEFORE navigating, with no fixture-ordering ambiguity.
 
     `console_records`: optional mutable list. If given, every console ERROR
@@ -2894,32 +3233,27 @@ LEAK_PROBE_INIT = """
 """
 
 
-# The REALISTIC mistake: a real three.js renderer, a hand-rolled
+# The REALISTIC mistake: a real WebGL context, a hand-rolled
 # requestAnimationFrame render loop (not renderer.setAnimationLoop() — many
 # rigs write their own, and it matters: setAnimationLoop's internal loop is
 # stopped BY renderer.dispose() itself, via animation.stop(), which would
 # mask this exact leak class if used here), and a resize listener. destroy()
-# calls only renderer.dispose() — tears down internal subsystems but does
+# calls nothing that releases the context (the old three.js version only called renderer.dispose()) — it does
 # NOT release the WebGL context, does NOT touch this rig's own rAF handle,
 # and does NOT remove the listener (see plan §3.3). All three leak classes
 # must trip.
 LEAKY_RIG_MJS = (
-    "import * as THREE from 'three';\n"
     "export async function initRig(host) {\n"
     "  const canvas = host.createCanvas('meterChrome');\n"
-    "  const renderer = new THREE.WebGLRenderer({ canvas, alpha: true });\n"
-    "  renderer.setSize(64, 64, false);\n"
-    "  const scene = new THREE.Scene();\n"
-    "  const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 10);\n"
-    "  camera.position.z = 2;\n"
-    "  const mesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshBasicMaterial({ color: 0x00ff00 }));\n"
-    "  scene.add(mesh);\n"
-    "  function onResize() { renderer.setSize(64, 64, false); }\n"
+    "  canvas.width = canvas.height = 64;\n"
+    "  const gl = canvas.getContext('webgl2');\n"
+    "  function onResize() { canvas.width = canvas.height = 64; }\n"
     "  window.addEventListener('resize', onResize);\n"
-    "  function loop() { mesh.rotation.y += 0.01; renderer.render(scene, camera); requestAnimationFrame(loop); }\n"
+    "  let t = 0;\n"
+    "  function loop() { t += 0.01; gl.clearColor(0, (Math.sin(t) + 1) / 2, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); requestAnimationFrame(loop); }\n"
     "  requestAnimationFrame(loop);\n"
     "  return {\n"
-    "    destroy() { renderer.dispose(); },\n"
+    "    destroy() { /* frees nothing: no context loss, no cancelAnimationFrame, no removeEventListener */ },\n"
     "  };\n"
     "}\n"
 )
@@ -2929,33 +3263,22 @@ LEAKY_RIG_MJS = (
 # the listener by the same function reference, dispose scene resources,
 # dispose() then forceContextLoss(), drop the canvas. Zero leaks.
 CLEAN_RIG_MJS = (
-    "import * as THREE from 'three';\n"
     "export async function initRig(host) {\n"
     "  const canvas = host.createCanvas('meterChrome');\n"
-    "  const renderer = new THREE.WebGLRenderer({ canvas, alpha: true });\n"
-    "  renderer.setSize(64, 64, false);\n"
-    "  const scene = new THREE.Scene();\n"
-    "  const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 10);\n"
-    "  camera.position.z = 2;\n"
-    "  const geometry = new THREE.BoxGeometry(1, 1, 1);\n"
-    "  const material = new THREE.MeshBasicMaterial({ color: 0x00ff00 });\n"
-    "  const mesh = new THREE.Mesh(geometry, material);\n"
-    "  scene.add(mesh);\n"
-    "  function onResize() { renderer.setSize(64, 64, false); }\n"
+    "  canvas.width = canvas.height = 64;\n"
+    "  const gl = canvas.getContext('webgl2');\n"
+    "  function onResize() { canvas.width = canvas.height = 64; }\n"
     "  window.addEventListener('resize', onResize);\n"
+    "  let t = 0;\n"
     "  let rafHandle = null;\n"
-    "  function loop() { mesh.rotation.y += 0.01; renderer.render(scene, camera); rafHandle = requestAnimationFrame(loop); }\n"
+    "  function loop() { t += 0.01; gl.clearColor(0, (Math.sin(t) + 1) / 2, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); rafHandle = requestAnimationFrame(loop); }\n"
     "  rafHandle = requestAnimationFrame(loop);\n"
     "  return {\n"
     "    destroy() {\n"
     "      cancelAnimationFrame(rafHandle);\n"
     "      window.removeEventListener('resize', onResize);\n"
-    "      scene.traverse((obj) => {\n"
-    "        if (obj.geometry) obj.geometry.dispose();\n"
-    "        if (obj.material) obj.material.dispose();\n"
-    "      });\n"
-    "      renderer.dispose();\n"
-    "      renderer.forceContextLoss();\n"
+    "      const lose = gl.getExtension('WEBGL_lose_context');\n"
+    "      if (lose) lose.loseContext();\n"
     "      canvas.remove();\n"
     "    },\n"
     "  };\n"
@@ -2974,22 +3297,17 @@ def _write_rig_theme(local_theme_dir, theme_id, name, mjs_source):
 
 
 # ── S3: the host-side reaper ────────────────────────────────────────────
-# Same rig, same real three.js renderer as LEAKY_RIG_MJS above, but destroy()
+# Same rig, same real WebGL context as LEAKY_RIG_MJS above, but destroy()
 # is a true no-op — not even renderer.dispose(). This is the case teardownRig()
 # itself must defend against: a rig that skipped or threw partway through its
 # own cleanup and left its canvas still attached to its mount.
 SKIP_DESTROY_RIG_MJS = (
-    "import * as THREE from 'three';\n"
     "export async function initRig(host) {\n"
     "  const canvas = host.createCanvas('meterChrome');\n"
-    "  const renderer = new THREE.WebGLRenderer({ canvas, alpha: true });\n"
-    "  renderer.setSize(64, 64, false);\n"
-    "  const scene = new THREE.Scene();\n"
-    "  const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 10);\n"
-    "  camera.position.z = 2;\n"
-    "  const mesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshBasicMaterial({ color: 0x00ff00 }));\n"
-    "  scene.add(mesh);\n"
-    "  function loop() { mesh.rotation.y += 0.01; renderer.render(scene, camera); requestAnimationFrame(loop); }\n"
+    "  canvas.width = canvas.height = 64;\n"
+    "  const gl = canvas.getContext('webgl2');\n"
+    "  let t = 0;\n"
+    "  function loop() { t += 0.01; gl.clearColor(0, (Math.sin(t) + 1) / 2, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); requestAnimationFrame(loop); }\n"
     "  requestAnimationFrame(loop);\n"
     "  return { destroy() {} };\n"
     "}\n"
@@ -3365,162 +3683,6 @@ def test_ptt_size_token_actually_sizes_the_button(browser, static_server, local_
     assert not errors, f"uncaught page errors: {errors}"
 
 
-LOCAL_AVATAR_REGISTRY_MJS = (
-    "export default [{ id: 'localhead', name: 'Local Head', kind: '2d' }];\n"
-)
-
-
-def test_local_avatar_registry_entry_appears_in_picker(browser, static_server, local_avatar_dir):
-    """An avatar contributed only by avatar/local/registry.mjs shows up in
-    #avatarSelect."""
-    os.makedirs(local_avatar_dir, exist_ok=True)
-    _write(os.path.join(local_avatar_dir, "registry.mjs"), LOCAL_AVATAR_REGISTRY_MJS)
-
-    server = StubControlServer()
-    server.start()
-    ctx, page, errors, console_errors = _new_page(browser, static_server, server)
-    page.wait_for_function(
-        "() => Array.from(document.getElementById('avatarSelect').options).some(o => o.value === 'localhead')",
-        timeout=10000)
-
-    ctx.close()
-    server.stop()
-    assert not errors, f"uncaught page errors: {errors}"
-
-
-def test_absent_local_avatar_registry_is_silent(browser, static_server, local_avatar_dir):
-    """No avatar/local/registry.mjs (the normal case) — the built-in
-    registry populates the picker and logs no error."""
-    assert not os.path.isdir(local_avatar_dir)
-
-    server = StubControlServer()
-    server.start()
-    ctx, page, errors, console_errors = _new_page(browser, static_server, server)
-    page.wait_for_function(
-        "() => document.getElementById('avatarSelect').options.length > 0", timeout=10000)
-
-    values = page.evaluate("() => Array.from(document.getElementById('avatarSelect').options).map(o => o.value)")
-    assert "localhead" not in values
-    assert "brunette" in values
-    # Same native 404 devtools noise as the theme manifest case (see there);
-    # filtered out, only app-level console.error calls should remain.
-    app_errors = [e for e in console_errors if "Failed to load resource" not in e]
-    assert app_errors == [], f"console.error fired for an absent local registry: {app_errors}"
-
-    ctx.close()
-    server.stop()
-    assert not errors, f"uncaught page errors: {errors}"
-
-
-def test_saved_local_avatar_id_resolves_instead_of_falling_back(browser, static_server, local_avatar_dir):
-    """The async-import ordering seam: a saved va-avatar-model pointing at a
-    LOCAL avatar id must resolve to that entry once the local registry has
-    merged, not silently fall back to DEFAULT_AVATAR_ID because the picker
-    (and selectedAvatarId's validity check) ran before the merge landed."""
-    os.makedirs(local_avatar_dir, exist_ok=True)
-    _write(os.path.join(local_avatar_dir, "registry.mjs"), LOCAL_AVATAR_REGISTRY_MJS)
-
-    server = StubControlServer()
-    server.start()
-    ctx, page, errors, console_errors = _new_page(
-        browser, static_server, server,
-        extra_init="localStorage.setItem('va-avatar-model', 'localhead');")
-    page.wait_for_function(
-        "() => document.getElementById('avatarSelect').options.length > 0", timeout=10000)
-
-    assert page.evaluate("() => selectedAvatarId()") == "localhead", \
-        "saved local avatar id fell back to the default instead of resolving"
-    assert page.evaluate("() => document.getElementById('avatarSelect').value") == "localhead", \
-        "the picker's selected option did not reflect the saved local avatar id"
-
-    ctx.close()
-    server.stop()
-    assert not errors, f"uncaught page errors: {errors}"
-
-
-def _parse_avatar_registry(index_html_src):
-    """Text-scrape the exported index.html's `const AVATAR_REGISTRY = [...]`
-    literal — deliberately not a JS eval, so this stays honest about the
-    exported tree's actual bytes rather than trusting some other module to
-    interpret them. Each entry is one line; id/kind/model are pulled by
-    field, not by a fixed set of known ids, so a future entry is covered
-    automatically."""
-    m = re.search(r"const AVATAR_REGISTRY = \[(.*?)\n\];", index_html_src, re.S)
-    assert m, "AVATAR_REGISTRY literal not found — index.html format changed, update this test's scrape"
-    entries = []
-    for line in m.group(1).splitlines():
-        idm = re.search(r'id:\s*"([^"]+)"', line)
-        if not idm:
-            continue
-        kindm = re.search(r'kind:\s*"([^"]+)"', line)
-        modelm = re.search(r'model:\s*"([^"]+)"', line)
-        entries.append({
-            "id": idm.group(1),
-            "kind": kindm.group(1) if kindm else None,
-            "model": modelm.group(1) if modelm else None,
-        })
-    return entries
-
-
-def test_public_avatar_registry_assets_all_ship(tmp_path):
-    """Every entry in the PUBLIC AVATAR_REGISTRY must resolve to an asset
-    that actually ships in the export — not just checking what's IN the
-    export, but whether what ships can run. The 2D Monarch entry shipped
-    with no image (webclient/avatar/refs/ is gitignored, never tracked),
-    leaving a dead, unloadable row in a downstream stranger's avatar picker.
-
-    Runs against the real `scripts/export-public.sh` output (git-ls-files
-    based), not the browser harness's `_webclient_temp_root` — that fixture
-    only excludes themes/local/ and avatar/local/ by name, so a gitignored
-    asset elsewhere (like avatar/refs/) that still happens to exist on this
-    dev box would pass there without proving anything. The export is the
-    actual clean-clone condition.
-
-    Mechanical, not a hardcoded id list: kind "3d" entries are checked via
-    their own `model` path; kind "2d" entries via avatar2d.mjs's own
-    MONARCH_URL constant, scraped from its source rather than restated here.
-    A future avatar with a missing asset, or an unrecognized kind, fails
-    this automatically."""
-    repo_root = os.path.dirname(HERE)
-    if not _release_tooling_available(repo_root):
-        pytest.skip("release tooling is not part of the public export "
-                    "(scripts/ and git history are private-tree-only)")
-    dest = os.path.join(str(tmp_path), "pbexp")
-    export = subprocess.run(
-        ["bash", "scripts/export-public.sh", dest],
-        cwd=repo_root, capture_output=True, text=True, timeout=60)
-    assert export.returncode == 0, f"export failed:\nstdout: {export.stdout}\nstderr: {export.stderr}"
-
-    web_dir = os.path.join(dest, "webclient")
-    with open(os.path.join(web_dir, "index.html")) as f:
-        registry = _parse_avatar_registry(f.read())
-    assert registry, "empty AVATAR_REGISTRY in the export — parsing regression, not the bug under test"
-
-    with open(os.path.join(web_dir, "avatar", "avatar2d.mjs")) as f:
-        avatar2d_src = f.read()
-    kind_2d_match = re.search(r'MONARCH_URL\s*=\s*"([^"]+)"', avatar2d_src)
-    assert kind_2d_match, "avatar2d.mjs no longer defines MONARCH_URL the same way — update this test's scrape"
-    kind_2d_path = kind_2d_match.group(1)
-
-    failures = []
-    for entry in registry:
-        if entry["kind"] == "3d":
-            rel = entry["model"]
-            if not rel:
-                failures.append(f"{entry['id']}: kind 3d entry with no model path")
-                continue
-        elif entry["kind"] == "2d":
-            rel = kind_2d_path
-        else:
-            failures.append(f"{entry['id']}: unrecognized kind {entry['kind']!r} — teach this test its asset path")
-            continue
-        asset_path = os.path.normpath(os.path.join(web_dir, rel))
-        if not os.path.isfile(asset_path) or os.path.getsize(asset_path) == 0:
-            failures.append(f"{entry['id']} ({rel}): missing or empty asset at {asset_path}")
-
-    assert not failures, "public avatar registry entries with missing/empty assets:\n" + "\n".join(failures)
-
-
 def _release_tooling_available(repo_root):
     """True only in the real dev repo: scripts/ ships there but is
     deliberately excluded from every export (export-public.sh's own
@@ -3541,7 +3703,7 @@ def _release_tooling_available(repo_root):
 
 def test_export_script_excludes_local_overlay_dirs(tmp_path):
     """scripts/export-public.sh must exit 0 and produce a tree with neither
-    webclient/themes/local/ nor webclient/avatar/local/ anywhere — they're
+    webclient/themes/local/ nor webclient/characters/local/ anywhere — they're
     untracked (git ls-files already skips them), so the export needs no
     special-case transform for them at all."""
     repo_root = os.path.dirname(HERE)
@@ -3744,7 +3906,7 @@ CHECK_HOOKS = os.path.join(THEMES_DIR, "check-hooks.py")
 INDEX_HTML = os.path.join(HERE, "index.html")
 
 
-# The absent local overlay (themes/local/, avatar/local/ — untracked-by-design,
+# The absent local overlay (themes/local/, characters/local/ — untracked-by-design,
 # normal on every clone but this developer's own) makes Chromium emit its own
 # unsuppressable native "Failed to load resource: 404" console line for these
 # two urls specifically — no application code can silence a devtools network
@@ -3757,7 +3919,7 @@ INDEX_HTML = os.path.join(HERE, "index.html")
 # for every clone without HA_URL/HA_TOKEN set (see ha_deck.py), and the same
 # native-log ceiling applies — no JS can silence Chromium's own report of a
 # fetch() response status.
-KNOWN_OPTIONAL_LOCAL_OVERLAY_404_URLS = ("avatar/local/registry.mjs", "themes/local/themes.json", "/ha/states")
+KNOWN_OPTIONAL_LOCAL_OVERLAY_404_URLS = ("characters/local/manifest.json", "themes/local/themes.json", "/ha/states")
 
 
 def _filter_known_optional_404s(console_records):
@@ -6450,7 +6612,7 @@ def test_deck_legends_stay_unique_for_shared_prefix_names(browser, deck_server):
     # `textContent` equality alone can't see CSS `text-overflow: ellipsis`
     # doing the actual damage -- two DIFFERENT full names can still render
     # IDENTICALLY once clipped to the column's width (the owner's actual
-    # "ALDWIN'S ECHO..." complaint). A short-enough legend should never
+    # "THE USER'S ECHO..." complaint). A short-enough legend should never
     # need the ellipsis at all.
     truncated = [i["text"] for i in info if i["truncated"]]
     assert not truncated, f"legend(s) still wide enough to be CSS-ellipsis-truncated: {truncated}"
@@ -7846,6 +8008,235 @@ def test_server_without_barge_cancel_gets_no_barge_in_and_no_audio_is_dropped(cl
     assert _wait(page, lambda: _scheduled(page) == 1), "audio was dropped although no barge_in was sent"
 
 
+# ── TYGER duplex browser contract ──────────────────────────────────────
+
+# Recorded from `git show HEAD:webclient/index.html` before D7/D8 edits.
+# The PTT send expression is an embedded fixture because this slice permits
+# edits to this test file but no separate fixture path.
+PRE_D8_PTT_SEND_EXPRESSION = 'duplexState === "live" && openMicStreaming ? tagDuplexMic(d.pcm, d.captureTime ?? micCtx.currentTime) : d.pcm'
+
+
+def test_d8_prechange_ptt_send_expression_is_byte_identical():
+    html = open(os.path.join(HERE, "index.html"), encoding="utf-8").read()
+    line = next(line for line in html.splitlines() if "ws.send(duplexState" in line)
+    assert line.split("ws.send(", 1)[1].rsplit(");", 1)[0] == PRE_D8_PTT_SEND_EXPRESSION
+
+
+def test_backchannel_clip_client_gate_and_reply_zero_without_browser():
+    if not shutil.which("node"):
+        pytest.skip("node is unavailable")
+    html = open(os.path.join(HERE, "index.html"), encoding="utf-8").read()
+    start = html.index("const BACKCHANNEL_CLIP_S =")
+    end = html.index("// ── Mic capture", start)
+    clip_code = html[start:end]
+    tag_code = html[html.index("function resetDuplexGain()"):html.index("let nextStartTime = 0;")]
+    script = """
+const assert = require('node:assert/strict');
+const TARGET_RATE=16000;
+let starts=0, playCtx=null, tygerCapable=false, duplexState='off';
+let duplexReplyId=17, duplexSchedule=[], duplexMasterGain=null;
+const els={voiceSelect:{value:'jean'}};
+const ctx={currentTime:10,sampleRate:16000,destination:{},
+  createBuffer(n,count,rate){const data=new Float32Array(count);return {duration:count/rate,getChannelData(){return data}}},
+  createBufferSource(){return {connect(){},start(){starts++},onended:null}}};
+function ensurePlayCtx(){playCtx=ctx;return ctx}
+function noteLocalPlayback(){}
+function sendPlayback(){throw Error('clip sent a playback frame')}
+const liveSources=new Set();
+function updateSpeakingIndicator(){}
+""" + tag_code + clip_code + """
+playBackchannelClip();
+assert.equal(starts,0); // no VOICE_TYGER_URL snapshot
+tygerCapable=true;
+playBackchannelClip();
+assert.equal(starts,0); // TYGER reachable, PTT still off
+duplexState='live';
+playBackchannelClip();
+assert.equal(starts,1);
+const tag=new DataView(tagDuplexMic(new Int16Array([1]).buffer,10.17));
+assert.equal(tag.getInt32(4,true),0);
+assert.equal(tag.getInt32(8,true),0);
+assert.equal(duplexReplyId,17); // clip did not start a TTS reply
+"""
+    proc = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+
+def _enter_duplex(page, server):
+    server.tyger = True
+    page.evaluate("() => ws.send(JSON.stringify({type:'config_get'}))")
+    page.wait_for_function("() => tygerCapable === true")
+    page.evaluate("() => { els.wakeToggle.checked = true; els.wakeToggle.dispatchEvent(new Event('change')); }")
+    assert _wait(page, lambda: any(m.get("type") == "duplex" and m.get("on") for m in server.text_msgs))
+    server.send({"type": "duplex_state", "state": "live"})
+    page.wait_for_function("() => duplexState === 'live' && openMicStreaming && micNode !== null", timeout=10000)
+
+
+def test_duplex_backchannel_clip_has_no_tts_or_playback_start(client):
+    page, server = client
+    server.send({"type": "duck", "gain": 1.0, "backchannel": True})
+    assert page.evaluate("() => backchannelClipUntil") == 0
+    _enter_duplex(page, server)
+    server.send({"type": "duck", "gain": 1.0, "backchannel": True})
+    page.wait_for_function("() => backchannelClipUntil > backchannelClipFrom && backchannelClipFrom > 0")
+    assert server.playback_frames() == []
+    assert page.evaluate("() => duplexReplyId") == 0
+    assert page.evaluate("""() => {
+      const tag = new DataView(tagDuplexMic(new Int16Array(1).buffer,
+                                            (backchannelClipFrom + backchannelClipUntil) / 2));
+      return [tag.getInt32(4, true), tag.getInt32(8, true)];
+    }""") == [0, 0]
+
+
+def test_tyger_off_frames_byte_identical(client):
+    page, server = client
+    assert page.evaluate("() => tygerCapable") is False
+    _resync_config(page, server, False)            # connection + config up first, as the PTT tests do
+    _hold(page, "#ptt")
+    assert _wait(page, lambda: bool(server.binary_payloads), 10000), "PTT hold streamed nothing"
+    assert all(not frame.startswith(b"TYG1") for frame in server.binary_payloads)
+    assert all(len(frame) % 2 == 0 for frame in server.binary_payloads)
+    page.mouse.up()
+    page.evaluate("() => { els.wakeToggle.checked = true; els.wakeToggle.dispatchEvent(new Event('change')); }")
+    assert _wait(page, lambda: any(m == {"type": "config_set", "wake_word": True} for m in server.text_msgs))
+
+
+def test_duplex_tags_reply_and_tracks_scheduled_underrun(client):
+    page, server = client
+    _enter_duplex(page, server)
+    assert page.evaluate("() => micCtx === playCtx") is True
+    assert _wait(page, lambda: any(f.startswith(b"TYG1") for f in server.binary_payloads))
+    server.send({"type": "tts_start", "reply_id": 17, "sample_rate": 24000})
+    page.wait_for_function("() => duplexReplyId === 17")
+    server.send_audio(0.2)
+    page.wait_for_function("() => duplexSchedule.length === 1")
+    first = page.evaluate("() => ({at: duplexSchedule[0].at, end: duplexSchedule[0].end})")
+    assert first["end"] == 3200
+    # wait on the AUDIO clock, not wall time: headless, playCtx lags the wall clock, and a forced
+    # underrun before the first buffer has really ended would overlap it instead of leaving a gap
+    page.wait_for_function(f"() => playCtx.currentTime > {first['at']} + 0.2 + 0.03", timeout=3000)
+    # Force the real enqueuePlayback underrun restart and inspect the tag in
+    # its inserted 20 ms gap, then inside the resumed buffer.
+    page.evaluate("() => { nextStartTime = playCtx.currentTime - 0.1; enqueuePlayback(new Int16Array(3200).buffer); }")
+    second = page.evaluate("() => duplexSchedule[1]")
+    assert second["start"] == 3200
+    samples = page.evaluate("""(at) => [
+      new DataView(tagDuplexMic(new Int16Array(1).buffer, at - .005)).getInt32(8, true),
+      new DataView(tagDuplexMic(new Int16Array(1).buffer, at + .05)).getInt32(8, true),
+      new DataView(tagDuplexMic(new Int16Array(1).buffer, at + .05)).getInt32(4, true)
+    ]""", second["at"])
+    assert samples == [-1, 4000, 17]
+    server.send({"type": "tts_end", "reply_id": 17})
+    page.wait_for_function("() => duplexReplyId === 0")
+    assert page.evaluate("(at) => new DataView(tagDuplexMic(new Int16Array(1).buffer, at + .05)).getInt32(4, true)", second["at"]) == 17
+
+
+def test_duplex_capture_uses_playback_context(client):
+    page, server = client
+    _enter_duplex(page, server)
+    assert page.evaluate("() => micCtx === playCtx") is True
+
+
+def test_duck_ramps_master_and_degradation_resets(client):
+    page, server = client
+    _enter_duplex(page, server)
+    server.send_audio(0.5)
+    page.wait_for_function("() => duplexMasterGain !== null")
+    server.send({"type": "duck", "gain": 0.126})
+    page.wait_for_function("() => Math.abs(duplexMasterGain.gain.value - 0.126) < .01", timeout=2000)  # the ramp runs on playCtx's clock, which lags wall time headless
+    assert abs(page.evaluate("() => duplexMasterGain.gain.value") - 0.126) < .01
+    server.send({"type": "duck", "gain": 1.0})
+    page.wait_for_function("() => Math.abs(duplexMasterGain.gain.value - 1.0) < .01", timeout=2000)  # the ramp runs on playCtx's clock, which lags wall time headless
+    assert abs(page.evaluate("() => duplexMasterGain.gain.value") - 1.0) < .01
+    server.send({"type": "duck", "gain": 0.126})
+    page.wait_for_timeout(90)
+    server.send({"type": "duplex_state", "state": "degraded"})
+    page.wait_for_function("() => duplexState === 'degraded' && duplexMasterGain.gain.value === 1")
+    assert page.evaluate("() => assistantAudioActive()") is True
+    before = server.binary_frames
+    page.wait_for_timeout(150)
+    assert server.binary_frames == before
+
+
+def _duplex_node_check(body):
+    """Exercise the page's pure clock/tag functions without Chromium."""
+    if not shutil.which("node"):
+        pytest.skip("node is unavailable")
+    html = open(os.path.join(HERE, "index.html"), encoding="utf-8").read()
+    start = html.index("function resetDuplexGain()")
+    end = html.index("let nextStartTime = 0;", start)
+    functions = html[start:end]
+    script = """
+const assert = require('node:assert/strict');
+const TARGET_RATE = 16000;
+let playCtx = {currentTime: 1};
+let duplexMasterGain = null, duplexReplyId = 17, duplexSchedule = [];
+""" + functions + body
+    proc = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_duplex_sample_cursor_tracks_schedule_and_gap_without_browser():
+    _duplex_node_check("""
+duplexSchedule = [
+  {start:0,end:3200,at:1.02},
+  {start:3200,end:6400,at:1.35}
+];
+assert.equal(duplexSampleAt(1.12), 1600);
+assert.equal(duplexSampleAt(1.30), -1);
+assert.equal(duplexSampleAt(1.40), 4000);
+const tag = new DataView(tagDuplexMic(new Int16Array([1,2]).buffer, 1.40));
+assert.equal(tag.getInt32(4, true), 17);
+assert.equal(tag.getInt32(8, true), 4000);
+assert.equal(tag.byteLength, 16);
+duplexSchedule[1].replyId = 17;
+duplexReplyId = 0; // tts_end has arrived, but the buffer is still scheduled
+assert.equal(new DataView(tagDuplexMic(new Int16Array(1).buffer, 1.40)).getInt32(4, true), 17);
+""")
+
+
+def test_duplex_shared_context_and_duck_reset_source_contract():
+    html = open(os.path.join(HERE, "index.html"), encoding="utf-8").read()
+    assert 'if (isOpenMic && duplexState === "live") {\n    micCtx = ensurePlayCtx();' in html
+    assert 'else if (ev.state === "degraded") { resetDuplexAudio(); setOpenMicMode(true, ""); }' in html
+    _duplex_node_check("""
+let gain = {value:.126, cancelScheduledValues(){}, setValueAtTime(v){this.value=v}};
+duplexMasterGain = {gain};
+resetDuplexAudio();
+assert.equal(gain.value, 1);
+assert.equal(duplexReplyId, 0);
+""")
+
+
+def test_tyger_off_frames_byte_identical_without_browser():
+    if not shutil.which("node"):
+        pytest.skip("node is unavailable")
+    html = open(os.path.join(HERE, "index.html"), encoding="utf-8").read()
+    line = next(line for line in html.splitlines() if "ws.send(duplexState" in line)
+    expr = line.split("ws.send(", 1)[1].rsplit(");", 1)[0]
+    script = """
+const assert = require('node:assert/strict');
+const duplexState='off', openMicStreaming=false;
+const d={pcm:new Uint8Array([1,2,3,4]).buffer};
+const tagDuplexMic=()=>{throw Error('tagged an off frame')};
+const out=(""" + expr + """);
+assert.equal(out,d.pcm);
+assert.deepEqual(Array.from(new Uint8Array(out)),[1,2,3,4]);
+"""
+    proc = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_duplex_duck_ramp_times_without_browser():
+    _duplex_node_check("""
+const ramps=[];
+const gain={value:1,cancelScheduledValues(){},setValueAtTime(v){this.value=v},linearRampToValueAtTime(v,t){ramps.push([v,t])}};
+duplexMasterGain={gain};
+setDuplexGain(.126);
+setDuplexGain(1);
+assert.deepEqual(ramps,[[.126,1.06],[1,1.12]]);
+""")
+
+
 # ── PTT hold: the client tells the server it holds the floor ──────────────
 # {"type":"ptt","state":"down"} on press, "up" on release BEFORE the tail silence
 # (the first zero-filled "b" run after the speech). Mouse/touch and Space both count.
@@ -8019,3 +8410,279 @@ def test_connect_failure_hint_names_the_origin_cause(browser, static_server):
     assert "origin" in log.lower() and "VOICE_WS_ORIGINS" in log and "VOICE_ALLOWED_HOSTS" in log, log
     assert "nothing is listening" in log.lower(), log
     ctx.close()
+
+
+# ── Image / list cards and the busy line ────────────────────────────────────
+
+def _card_frames(image_id="aaaa1111bbbb", caption="A red barn", source="generated",
+                 chunk_raw=3000, sha=None, drop_seq=None, job=None):
+    """The frames client_media.build_image_messages would send for a real JPEG."""
+    import base64
+    import hashlib
+    from PIL import Image as _Img
+    buf = io.BytesIO()
+    _Img.effect_noise((466, 466), 80).convert("RGB").save(buf, "JPEG", quality=70)
+    jpeg = buf.getvalue()
+    pieces = [jpeg[i:i + chunk_raw] for i in range(0, len(jpeg), chunk_raw)]
+    begin = {"type": "image_begin", "id": image_id, "mime": "image/jpeg", "w": 466, "h": 466,
+             "bytes": len(jpeg), "chunks": len(pieces), "caption": caption, "source": source}
+    if job:
+        begin["job"] = job
+    frames = [begin]
+    for seq, piece in enumerate(pieces):
+        if seq == drop_seq:
+            continue
+        frames.append({"type": "image_chunk", "id": image_id, "seq": seq,
+                       "data": base64.b64encode(piece).decode("ascii")})
+    frames.append({"type": "image_end", "id": image_id, "sha256": sha or hashlib.sha256(jpeg).hexdigest()})
+    return frames
+
+
+def _send_all(server, frames):
+    for f in frames:
+        server.send(f)
+
+
+def _card_visible(page):
+    return page.evaluate("() => !document.getElementById('mediaCard').hidden")
+
+
+def test_card_appears_after_verified_reassembly(client):
+    page, server = client
+    _send_all(server, _card_frames(caption="<b>bold</b> barn"))
+    page.wait_for_function("() => !document.getElementById('mediaCard').hidden", timeout=5000)
+    page.wait_for_function("() => document.getElementById('mediaCardImg').naturalWidth > 0", timeout=5000)
+    # Caption is text, never markup.
+    assert page.evaluate("() => document.getElementById('mediaCardCaption').textContent") == "<b>bold</b> barn"
+    assert page.evaluate("() => document.getElementById('mediaCard').querySelector('b')") is None
+    assert page.evaluate("() => document.getElementById('mediaCardImg').naturalWidth") == 466
+
+
+def test_card_refused_on_sha_mismatch(client):
+    page, server = client
+    _send_all(server, _card_frames(sha="0" * 64))
+    page.wait_for_function("() => document.getElementById('log').textContent.includes('sha mismatch')", timeout=5000)
+    assert not _card_visible(page)
+
+
+def test_card_refused_on_gap_and_bad_size(client):
+    page, server = client
+    _send_all(server, _card_frames(drop_seq=1))
+    page.wait_for_function("() => document.getElementById('log').textContent.includes('gap')", timeout=5000)
+    assert not _card_visible(page)
+    frames = _card_frames(image_id="cccc2222dddd")
+    frames[0]["bytes"] += 5                       # declared size does not match what arrives
+    _send_all(server, frames)
+    page.wait_for_function("() => document.getElementById('log').textContent.includes('size mismatch')", timeout=5000)
+    assert not _card_visible(page)
+
+
+def test_card_dropped_after_silence(client):
+    page, server = client
+    page.evaluate("() => { cardAssembler.timeoutMs = 300; }")
+    frames = _card_frames()
+    server.send(frames[0])
+    server.send(frames[1])
+    page.wait_for_function("() => document.getElementById('log').textContent.includes('dropped: timeout')", timeout=5000)
+    server.send(frames[-1])                        # end for a dropped transfer is ignored
+    page.wait_for_timeout(200)
+    assert not _card_visible(page)
+
+
+def test_bad_transfer_does_not_clobber_the_showing_card(client):
+    page, server = client
+    _send_all(server, _card_frames(caption="first"))
+    page.wait_for_function("() => !document.getElementById('mediaCard').hidden", timeout=5000)
+    _send_all(server, _card_frames(image_id="eeee3333ffff", caption="second", sha="1" * 64))
+    page.wait_for_function("() => document.getElementById('log').textContent.includes('sha mismatch')", timeout=5000)
+    assert page.evaluate("() => document.getElementById('mediaCardCaption').textContent") == "first"
+
+
+def test_newer_card_replaces_undecided_older_one(client):
+    page, server = client
+    _send_all(server, _card_frames(caption="first"))
+    page.wait_for_function("() => !document.getElementById('mediaCard').hidden", timeout=5000)
+    _send_all(server, _card_frames(image_id="eeee3333ffff", caption="second", source="nearby"))
+    page.wait_for_function("() => document.getElementById('mediaCardCaption').textContent === 'second'", timeout=5000)
+    assert not [m for m in server.text_msgs if m.get("type") == "image_choice"]
+
+
+def test_keep_downloads_and_reports_toss_hides_and_reports(client):
+    page, server = client
+    _send_all(server, _card_frames(caption="A red barn!"))
+    page.wait_for_function("() => !document.getElementById('mediaCard').hidden", timeout=5000)
+    with page.expect_download() as dl:
+        page.click("#mediaCardKeep")
+    assert dl.value.suggested_filename == "a-red-barn.jpg"
+    page.wait_for_function("() => document.getElementById('mediaCard').hidden", timeout=5000)
+    for _ in range(50):
+        if [m for m in server.text_msgs if m.get("type") == "image_choice"]:
+            break
+        page.wait_for_timeout(100)
+    assert [m for m in server.text_msgs if m.get("type") == "image_choice"] == [
+        {"type": "image_choice", "id": "aaaa1111bbbb", "choice": "keep"}]
+    _send_all(server, _card_frames(image_id="eeee3333ffff"))
+    page.wait_for_function("() => !document.getElementById('mediaCard').hidden", timeout=5000)
+    page.click("#mediaCardToss")
+    page.wait_for_function("() => document.getElementById('mediaCard').hidden", timeout=5000)
+    for _ in range(50):
+        if len([m for m in server.text_msgs if m.get("type") == "image_choice"]) == 2:
+            break
+        page.wait_for_timeout(100)
+    assert server.text_msgs[-1] == {"type": "image_choice", "id": "eeee3333ffff", "choice": "toss"}
+
+
+def test_card_fits_a_phone_viewport(client):
+    page, server = client
+    page.set_viewport_size({"width": 360, "height": 640})
+    _send_all(server, _card_frames(caption="x " * 150))
+    page.wait_for_function("() => !document.getElementById('mediaCard').hidden", timeout=5000)
+    box = page.locator("#mediaCard").bounding_box()
+    assert box["x"] >= 0 and box["x"] + box["width"] <= 360 and box["y"] >= 0 and box["y"] + box["height"] <= 640, box
+    for sel in ("#mediaCardKeep", "#mediaCardToss"):
+        b = page.locator(sel).bounding_box()
+        assert b["height"] >= 44 and b["y"] + b["height"] <= 640, (sel, b)
+
+
+def test_sha256_fallback_matches_web_crypto(client):
+    """Over plain http on a VPN there is no crypto.subtle; the JS fallback must agree."""
+    import hashlib
+    page, _ = client
+    data = [bytes(range(256)) * 3, b"", b"a" * 55, b"a" * 56, b"a" * 64]
+    got = page.evaluate("""async (arrs) => {
+        const out = [];
+        for (const a of arrs) {
+            const u = new Uint8Array(a);
+            window.__vaNoSubtle = false; const w = await sha256Hex(u);
+            window.__vaNoSubtle = true; const f = await sha256Hex(u);
+            out.push([w, f]);
+        }
+        window.__vaNoSubtle = false;
+        return out;
+    }""", [list(d) for d in data])
+    for d, (w, f) in zip(data, got):
+        assert w == f == hashlib.sha256(d).hexdigest()
+
+
+def test_activity_line_shows_while_a_job_runs(client):
+    page, server = client
+    line = "() => document.getElementById('activityLine')"
+    server.send({"type": "activity", "id": "0123456789ab", "scope": "job", "state": "running",
+                 "kind": "picture", "expect_s": 60, "seq": 0})
+    page.wait_for_function("() => !document.getElementById('activityLine').hidden", timeout=5000)
+    assert page.evaluate("() => document.getElementById('activityLine').textContent") == "Making a picture…"
+    server.send({"type": "activity", "id": "0123456789ab", "scope": "job", "state": "done", "kind": "picture"})
+    page.wait_for_function("() => document.getElementById('activityLine').hidden", timeout=5000)
+    server.send({"type": "activity", "id": "0123456789ab", "scope": "job", "state": "running", "kind": "places", "seq": 0})
+    server.send({"type": "activity", "id": "0123456789ab", "scope": "job", "state": "failed", "kind": "places"})
+    page.wait_for_function("() => document.getElementById('activityLine').textContent.includes('finish')", timeout=5000)
+
+
+# --- "An untouched seeded value follows the file" -------------------------------------------
+def _once(js):
+    """init_js runs on every load; run `js` on the first one only."""
+    return f"if(!localStorage.getItem('va-test-init')){{localStorage.setItem('va-test-init','1');{js}}}"
+
+
+def _voice_pairs(page):
+    return page.evaluate("() => JSON.parse(localStorage.getItem('va-persona-voices') || '{}')")
+
+
+def _voice_follow_case(browser, static_server, root, stored, marker, new_file):
+    init = _once(
+        f"localStorage.setItem('va-persona-voices',{json.dumps(json.dumps(stored))});"
+        + (f"localStorage.setItem('va-persona-voices-seeded',{json.dumps(marker)});" if marker is not None else ""))
+    return _seeded_client(browser, static_server, root, new_file, init_js=init)
+
+
+def test_persona_voice_seed_follows_file_when_untouched(browser, static_server, _webclient_temp_root):
+    """NEW BEHAVIOUR: stored pairing equals what the previous file put there -> replaced."""
+    with _voice_follow_case(browser, static_server, _webclient_temp_root,
+                            {"builtin:The Butler": "old"}, json.dumps({"builtin:The Butler": "old"}),
+                            {"builtin:The Butler": "new"}) as (page, server):
+        server.send(dict(CONFIG_STATE, voices=["new", "old", "jean"], voice="jean"))
+        page.wait_for_function(
+            "() => (JSON.parse(localStorage.getItem('va-persona-voices')) || {})['builtin:The Butler'] === 'new'",
+            timeout=10000)
+
+
+def test_persona_voice_seed_keeps_user_changed_pairing_on_file_update(browser, static_server, _webclient_temp_root):
+    """GUARD (user edits): stored pairing differs from the previous file's -> kept."""
+    with _voice_follow_case(browser, static_server, _webclient_temp_root,
+                            {"builtin:The Butler": "jean"}, json.dumps({"builtin:The Butler": "old"}),
+                            {"builtin:The Butler": "new", "builtin:The Bro": "fantine"}) as (page, server):
+        server.send(dict(CONFIG_STATE, voices=["new", "old", "jean", "fantine"], voice="jean"))
+        page.wait_for_function(
+            "() => (JSON.parse(localStorage.getItem('va-persona-voices')) || {})['builtin:The Bro'] === 'fantine'",
+            timeout=10000)
+        assert _voice_pairs(page)["builtin:The Butler"] == "jean", "file update overwrote a user's pairing"
+
+
+def test_persona_voice_seed_without_marker_stays_add_only(browser, static_server, _webclient_temp_root):
+    """GUARD (add-only path): no marker, stored differs from file -> unchanged."""
+    with _voice_follow_case(browser, static_server, _webclient_temp_root,
+                            {"builtin:The Butler": "old"}, None,
+                            {"builtin:The Butler": "new", "builtin:The Bro": "fantine"}) as (page, server):
+        server.send(dict(CONFIG_STATE, voices=["new", "old", "jean", "fantine"], voice="jean"))
+        page.wait_for_function(
+            "() => (JSON.parse(localStorage.getItem('va-persona-voices')) || {})['builtin:The Bro'] === 'fantine'",
+            timeout=10000)
+        assert _voice_pairs(page)["builtin:The Butler"] == "old"
+
+
+def _persona_follow_case(browser, static_server, root, stored, marker, new_file):
+    init = _once(
+        f"localStorage.setItem('va-personas',{json.dumps(json.dumps(stored))});"
+        + (f"localStorage.setItem('va-personas-seeded',{json.dumps(marker)});" if marker is not None else ""))
+    return _pseed(browser, static_server, root, new_file, init_js=init)
+
+
+def test_persona_seed_follows_file_when_untouched(browser, static_server, _webclient_temp_root):
+    """NEW BEHAVIOUR: stored text equals the previous file's -> replaced."""
+    with _persona_follow_case(browser, static_server, _webclient_temp_root,
+                              {"Echo": "v1"}, json.dumps({"Echo": "v1"}), {"Echo": "v2"}) as (page, server):
+        page.wait_for_function("() => JSON.parse(localStorage.getItem('va-personas')||'{}').Echo === 'v2'",
+                               timeout=10000)
+
+
+def test_persona_seed_keeps_user_edited_text_on_file_update(browser, static_server, _webclient_temp_root):
+    """GUARD (user edits): stored text differs from the previous file's -> kept; other keys still added."""
+    with _persona_follow_case(browser, static_server, _webclient_temp_root,
+                              {"Echo": "my edit"}, json.dumps({"Echo": "v1"}),
+                              {"Echo": "v2", "New": "n"}) as (page, server):
+        page.wait_for_function("() => 'New' in JSON.parse(localStorage.getItem('va-personas')||'{}')", timeout=10000)
+        assert _saved(page)["Echo"] == "my edit"
+
+
+def test_persona_seed_without_marker_stays_add_only(browser, static_server, _webclient_temp_root):
+    """GUARD (add-only path): no marker, stored differs from file -> unchanged."""
+    with _persona_follow_case(browser, static_server, _webclient_temp_root,
+                              {"Echo": "v1"}, None, {"Echo": "v2", "New": "n"}) as (page, server):
+        page.wait_for_function("() => 'New' in JSON.parse(localStorage.getItem('va-personas')||'{}')", timeout=10000)
+        assert _saved(page)["Echo"] == "v1"
+
+
+def test_persona_seed_update_of_selected_persona_does_not_select_apply_or_send(browser, static_server, _webclient_temp_root):
+    """NEW BEHAVIOUR + HARD RULE: updating the stored text of the selected persona leaves the
+    select, textarea and active key alone and sends no config_set."""
+    with _persona_follow_case(browser, static_server, _webclient_temp_root,
+                              {"Echo": "v1"}, json.dumps({"Echo": "v1"}), {"Echo": "v2"}) as (page, server):
+        page.wait_for_function("() => JSON.parse(localStorage.getItem('va-personas')||'{}').Echo === 'v2'",
+                               timeout=10000)
+        page.wait_for_timeout(400)
+        server.text_msgs.clear()
+        page.evaluate("""async () => {
+          document.getElementById('personaSelect').value = 'Echo';
+          document.getElementById('personaInput').value = 'v1';
+          localStorage.setItem('va-persona-active', 'Echo');
+          localStorage.setItem('va-personas', JSON.stringify({Echo: 'v1'}));
+          localStorage.setItem('va-personas-seeded', JSON.stringify({Echo: 'v1'}));
+          await seedPersonas();
+        }""")
+        assert _saved(page)["Echo"] == "v2"
+        assert page.evaluate("() => document.getElementById('personaSelect').value") == "Echo"
+        assert page.evaluate("() => document.getElementById('personaInput').value") == "v1"
+        assert page.evaluate("() => localStorage.getItem('va-persona-active')") == "Echo"
+        page.wait_for_timeout(300)
+        sent = [m for m in server.text_msgs if m.get("type") == "config_set" and "persona" in m]
+        assert not sent, sent

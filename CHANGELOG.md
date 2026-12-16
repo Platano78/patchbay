@@ -5,6 +5,46 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.10.0] - 2026-12-16
+
+### Upgrading
+
+- `permission_respond` now takes only the JSON values `true` or `false` for `approve`. Before, any non-empty value counted as a yes (`"false"`, `"no"` and `"0"` all allowed the action once); now anything else answers `ok: false` and leaves the approval pending. A client that sent strings must send booleans.
+- The agent-lane handoff now asks for and hears its own confirmation on the server (`VOICE_CONFIRM_TOOLS`): the server speaks the question and the model is not called for that turn.
+- New patch modules ship in this release; run `patches/apply.sh` again (`./setup.sh` does it on a fresh install).
+
+### Added
+
+- Long-term memory. A SQLite store with a core tier and a fact tier, remember / forget / undo by voice (handled by the server; the model only confirms), background extraction of facts the speaker states about themselves, a readable Memory panel in the cockpit, and a memory eval harness. See [docs/memory.md](docs/memory.md).
+- Calendar questions from a read-only iCal feed ("what is on my calendar tomorrow", "when is my next meeting"). See [docs/calendar.md](docs/calendar.md).
+- Reminders, lists and glanceable answer cards (image and list cards on the cockpit page, plus a busy line).
+- Nearby places by voice, with location privacy, categories and a scheduled refresh (`examples/patchbay-places-refresh.*`); local questions follow where the client is (home Wi-Fi, or on the go).
+- Pictures, songs, short videos and GIFs: image generate and search tools, camera requests, and delivery to a client app; the `make_picture` drop-in reaches an image server (`IMAGE_SERVER_*`, see the README).
+- Voice modes (skills) start on the server from an explicit voice allowlist, tolerate mishearings, remember what they said, and can bring their own joke or fact bank.
+- Device persona tier: a per-device persona, voice and verbosity, and several voices in one persona (speaker tags, a persona lint in `examples/speaker_check.py`, a Voices editor in the cockpit). See [docs/multi-voice-personas.md](docs/multi-voice-personas.md).
+- A line bank generator (`examples/line_bank.py`) for a character's stored reaction lines.
+- A live "what you can say" list a client can request (`capabilities_request`), covering only what has been checked by voice.
+- Promise guard: when a reply ends on a promise, the server follows up so it is kept or honestly withdrawn.
+- TYGER duplex floor: open-mic duck-then-decide on barge-in, with Smart Turn held while a duplex link is live, and one log line per duck episode.
+- Voice handoff to a background agent with a spoken confirmation before it starts. See [docs/agent-lane.md](docs/agent-lane.md).
+- Reply delivery: affect cues (`VOICE_AFFECT_CUE`, `VOICE_AFFECT_TAGS`), a remote-speech style prefix channel, one INFO line per TTS request, and a stall watchdog instead of a total-duration cap on speech.
+- `VOICE_HERMES_SHIM_MODEL` picks the shim model id; `VOICE_KNOWLEDGE_EXCLUDE` drops note collections from `knowledge_lookup`; conversation history has its own lookup tool.
+- Tests have a 300 s per-test timeout (`pytest-timeout`).
+- Client device status. A client can send `{"type":"client_status","device":"Watch","battery_pct":63,"charging":false,"external_power":false}`; the server keeps the last report per device name and the new always-armed `get_device_battery` tool answers "how is my battery" from it. `VOICE_CLIENT_STATUS=off` disables it. `patches/client_status.py` (new, listed in `apply.sh`), `patches/websocket_streamer.py`, `patches/voice_tools.py`, `docs/contracts/ws-client-protocol.md`, README.
+- Fallback brain. A `brains.json` entry with `"fallback": true` (or `VOICE_FALLBACK_BRAIN=<name>`; `off` disables) answers when a request to the active brain fails before any output: connection refused, connect timeout or an HTTP 5xx (a 503 "Loading model" included). The user hears "My main brain isn't answering, so this is <label>." first; the next request tries the active brain again. 4xx errors, read timeouts and failures after output started do not fall back. `patches/brain_control.py`, `patches/chat_completions_language_model.py`, README.
+
+### Changed
+
+- The cockpit's avatar pane now hosts the generic character player (`webclient/characters/`), fed from the page's phase, levels and `speaker` frames, with a Character select in settings. The bundled 3D heads, the 2D still avatar, the vendored three.js/TalkingHead/HeadAudio libraries, the `AVATAR_REGISTRY` and the theme `avatar` block are removed (the old files stay in git history). `webclient/serve.py` serves `.wasm` as `application/wasm`; `webclient/sw.js` never caches `characters/local/`.
+- Built-in personas were rewritten for lively back-and-forth (archetypes only).
+- The server says what really happened for time, mood, undo, forget, remember, battery and calendar answers instead of leaving it to the model; curse words are spoken in full and a reply never laughs at its own line.
+
+### Fixed
+
+- `permission_respond` no longer treats a string or number as approval (see Upgrading).
+- Hermes delegation reports no longer claim a Telegram copy that never happened. The post to `HERMES_TARGET` is now classified from Hermes's reply (accepted, skipped as a duplicate, rejected, or unconfirmed on timeout) and recorded apart from the job's own result; `hermes_status` adds one clause ("Telegram accepted the copy.", "The Telegram copy failed.", "I couldn't confirm the Telegram copy.") and `send_to_hermes` says when Hermes rejected or did not confirm the post. A finish that ran twice (for example when the 90 s card reset could not start) no longer posts a second message. A barge-in during the post no longer drops its result or writes the raw tool reply into the conversation, and `VOICE_HERMES_ANNOUNCE=off` no longer also stops the Telegram copy (only `VOICE_HERMES_NOTIFY=off` does). Nothing is retried. `patches/hermes_cockpit.py`.
+- A turn whose LLM request failed (server stopped or loading, bad request) ended with no text, so the user heard and saw nothing. It now speaks "My brain isn't answering right now. Try again in a few minutes." The sentence is not written into the chat history. `patches/chat_completions_language_model.py`.
+
 ## [2.9.0] - 2026-11-27
 
 ### Removed
@@ -14,7 +54,7 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - Wake word on Python 3.12 and newer: `pip install openwakeword onnxruntime` resolves to openwakeword 0.4.0 there (0.5 and later need `tflite-runtime`, which has no wheel), and the gate asked 0.4.0 for the bare name `hey_jarvis`, which it cannot resolve, so it failed open: the pipeline answered everything while the panel showed wake-gating on. The gate now resolves a bare model name to the wheel's bundled file on 0.4.x (paths pass through unchanged), and loads the model when the gate is switched on instead of on the first audio. A model that cannot load now switches the gate off with one log warning naming the model and the fix, and the panel's toggle shows that reason. SETUP's wake-word section says which Python versions need the one-time model download (3.10 and 3.11, openwakeword 0.6) and which have the models in the wheel (3.12 and newer, 0.4.0). `patches/wakeword_gate.py`, SETUP.md.
-- Printed hints and docs: `brain_discovery.py`'s own hints and the README name the framework venv's python (the script imports `httpx`, so a bare `python3` died with a traceback); SETUP shows `brain_lanes.py check --brains-json brains.json` (it otherwise reads `~/speech-to-speech/brains.json`); `examples/render_fillers.py` with no speech server prints one sentence naming the URL and exits 1 instead of a urllib traceback; the README's expected-skip list matches what clean hosts measured, and notes a custom `INSTALL_DIR` for the tests; the browser-test skip sentence no longer claims `websockets` is skipped on; AGENTS.md points the smoke check at "section 5" (SETUP has it inside step 4); SETUP's optional loopback-only `sed` lines touch only the `ExecStart=` line, no longer the template comment above it.
+- Printed hints and docs: `brain_discovery.py`'s own hints and the README name the framework venv's python (the script imports `httpx`, so a bare `python3` died with a traceback); SETUP shows `brain_lanes.py check --brains-json brains.json` (it otherwise reads `~/speech-to-speech/brains.json`); `examples/render_fillers.py` with no speech server prints one sentence naming the URL and exits 1 instead of a urllib traceback; the README's expected-skip list matches what clean hosts measured, and notes a custom `INSTALL_DIR` for the tests; the browser-test dependency and skip guidance was updated; AGENTS.md points the smoke check at "section 5" (SETUP has it inside step 4); SETUP's optional loopback-only `sed` lines touch only the `ExecStart=` line, no longer the template comment above it.
 - Cockpit page: the armed-tool list on the command legend no longer takes height from the meter and deck (it is capped to four rows and scrolls on its own, keyboard-focusable), so the PEAK/READY/RMS readout stays whole however many tools are armed; the legend's ARM line no longer prints the placeholder "the wake word" before connect (it stays hidden until the real phrase is known); the connection-failure hint now names both causes, nothing listening or the pipeline refusing the page's origin (`VOICE_WS_ORIGINS` / `VOICE_ALLOWED_HOSTS`), since the browser cannot tell them apart.
 - Documentation corrections: the model-endpoint check now shows the keyed `curl` form for hosted endpoints and `brain_lanes.py check`; the rollback in `patches/README.md` warns that it discards every uncommitted change under `src/speech_to_speech` and says to check `git status` first; the README test section says what the browser tests need on a minimal image (`libatomic1`, `playwright install-deps chromium`) and which failures skip (Chromium cannot launch) and which error (Playwright's driver cannot start); the systemd section says units are installed only if you want auto-start and that `enable --now` also starts them at every boot; the tyger README states the weights' licence before the install commands; `/models` is documented as a check of fixed port 8765.
 - Hermes delegations now reach you. With `HERMES_TARGET` set, a finished or failed voice delegation is posted to that chat with Hermes's full answer (capped at 3500 characters; `VOICE_HERMES_NOTIFY=off` to stop), and it is written into the assistant's conversation so it can tell you the result instead of guessing (independent of `VOICE_HERMES_ANNOUNCE`). `patches/hermes_cockpit.py`, `patches/s2s_pipeline.py`.
@@ -40,7 +80,7 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `examples/echo_gate_report.py`: stdlib-only fixed-format summary of `echo_gate.calib` log lines (fills the documented gap at README.md:381), with verdict line (`ECHO EVIDENCE` / `NO ECHO EVIDENCE`).
 - `playback` client frames (`start`/`end`/`cut`, always sent, metadata only) and `patches/floor_state.py`, the server's shared "who holds the floor" state. Every playback start logs `TURN_HEARD speech_stopped_to_heard_s=… first_audio_out_to_heard_s=…` (the time until the reply is actually audible; includes one-way network latency once, and is anchored at the VAD decision).
 - `VOICE_OVERLAP_OBSERVE` (off by default; needs `VOICE_ECHO_GATE=observe|on`): an open-mic client also streams mic frames while a reply plays; the server scores them under `phase=playback` and never queues them. `echo_gate_calib` lines gain ` phase=playback` only for those frames (unchanged otherwise), `config_state` gains `overlap_observe`, and `examples/echo_gate_report.py` prints a per-window table.
-- `services/tyger/`: optional turn-taker sidecar (GPU, own venv; the pipeline does not use it yet): `install.sh`, `run.sh`, a WebSocket server at `/v1/floor`, socket-activated user-unit templates in `systemd/patchbay-tyger.*.template`, and tests. See `services/tyger/README.md`.
+- `services/tyger/`: optional turn-taker sidecar (GPU, own venv): `install.sh`, `run.sh`, a WebSocket server at `/v1/floor`, socket-activated user-unit templates in `systemd/patchbay-tyger.*.template`, and tests. See `services/tyger/README.md`.
 
 ## [2.8.0] - 2026-09-24
 
